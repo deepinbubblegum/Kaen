@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kaen"
+version = "0.1.0"
+description = "Kaen: Block-wise Hybrid Next-Concept Modeling (Thai / English / Python)"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.4", "pyyaml", "tokenizers>=0.19", "transformers>=4.40"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["kaen*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
