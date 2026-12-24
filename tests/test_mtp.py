@@ -7,6 +7,7 @@ import sys
 import pytest
 import torch
 
+from kaen.models import mtp
 from kaen.models.blocks import Attention
 from kaen.models.mtp import MTPLM, ar_greedy, liger_ce, speculative_greedy
 
@@ -118,6 +119,20 @@ def test_speculative_greedy_is_lossless(which, prompt_len, trained):
         assert max(stats["accepted"]) == D and sum(stats["accepted"]) / len(stats["accepted"]) > 2
 
 
+@needs_cuda
+def test_speculative_greedy_runs_under_fp16_autocast(trained):
+    """bench_mtp_decode --amp-dtype fp16 (T4): both decoders run under fp16 autocast with their KV caches; on the
+    periodic model's decisive logits the speculative output still equals AR and the drafts are accepted."""
+    import copy
+    model = copy.deepcopy(trained).cuda()
+    prompt = trained.pattern[torch.arange(9) % 7][None].cuda()
+    with torch.autocast("cuda", dtype=torch.float16):
+        ref = ar_greedy(model, prompt, 60)
+        out, stats = speculative_greedy(model, prompt, 60)
+    assert torch.equal(out, ref)
+    assert sum(stats["accepted"]) / len(stats["accepted"]) > 2
+
+
 def test_depth_zero_speculative_is_plain_ar():
     model = tiny(depth=0).eval()
     prompt = torch.randint(1, V, (1, 5))
@@ -183,11 +198,15 @@ def test_fused_chunked_ce_matches_plain_ce(bf16, device):
 
 
 @needs_cuda
-def test_fused_chunked_ce_fp16_with_grad_scaler_matches_plain_ce():
+@pytest.mark.parametrize("out_dtype", [True, False])
+def test_fused_chunked_ce_fp16_with_grad_scaler_matches_plain_ce(out_dtype, monkeypatch):
     """T4 path: fp16 autocast + GradScaler (65536, its default start scale). The chunked CE's gradients are made
     unscaled inside forward and multiplied by the scaled upstream gradient in fp32 in backward, so after
     unscale_ loss, accuracy and every parameter's gradient (the tied tok_emb / lm_head weight included) equal
-    plain CE under the same fp16 autocast and scaler, with nothing inf / NaN."""
+    plain CE under the same fp16 autocast and scaler, with nothing inf / NaN. out_dtype=False: the fallback for
+    a torch without mm(out_dtype=) (fp16 operands multiplied in fp32)."""
+    if not out_dtype:
+        monkeypatch.setattr(mtp, "mm_out_dtype_ok", lambda: False)
     torch.backends.cuda.matmul.allow_tf32 = False
     ids = torch.randint(1, V, (3, 30), generator=torch.Generator().manual_seed(5)).cuda()
     runs = []
@@ -196,6 +215,20 @@ def test_fused_chunked_ce_fp16_with_grad_scaler_matches_plain_ce():
         model.ce_chunk = chunk
         runs.append(ce_run(model, ids, dtype=torch.float16, scaler=torch.amp.GradScaler("cuda", init_scale=2.0**16)))
     assert_same_ce(runs, half=True)
+
+
+def test_matmul_fallback_keeps_fp16_products_finite():
+    """dW of one chunk with a same-sign activation of 40 over 2048 rows sums to ~-8.2e4: past fp16's 65504.
+    The fallback multiplies fp16 in fp32 (finite, exact); bf16 keeps its 16-bit product (no overflow)."""
+    grad = torch.full((4, 2048), -1.0, dtype=torch.float16)  # p - 1 of a frequent target, transposed
+    x = torch.full((2048, 3), 40.0, dtype=torch.float16)
+    assert not torch.isfinite(grad @ x).all()  # what a fp16-output fallback would hand back
+    acc = torch.zeros(4, 3)
+    mtp._addmm_f32(acc, grad, x)  # CPU tensors take the fallback
+    assert torch.equal(acc, torch.full((4, 3), -81920.0))
+    out = torch.empty(4, 3)
+    mtp._mm_f32(grad.bfloat16(), x.bfloat16(), out)
+    assert torch.isfinite(out).all()
 
 
 @pytest.mark.skipif(liger_ce() is None, reason="liger needs Linux, CUDA and liger-kernel")
@@ -496,6 +529,7 @@ def _train(tmp_path, name: str, world: int, batch: int, *extra: str) -> tuple[di
         return torch.load(out / "ckpt.pt", weights_only=False), [json.loads(line) for line in f], logs[0]
 
 
+@pytest.mark.slow  # trains in subprocesses (~30 s): pytest -m slow, or the Kaggle CPU notebook
 def test_ddp_two_ranks_equal_one_process_with_the_global_batch(tmp_path):
     """2 gloo ranks x 2 rows = 1 process x 4 rows: same rows per step (BlockData slices), averaged gradients,
     the same losses, eval (sharded over ranks, all-reduced) and weights; one metrics file, a checkpoint
@@ -513,6 +547,7 @@ def test_ddp_two_ranks_equal_one_process_with_the_global_batch(tmp_path):
         torch.testing.assert_close(ck2["model"][k], v, atol=1e-4, rtol=1e-3, msg=k)
 
 
+@pytest.mark.slow  # trains in subprocesses (~30 s): pytest -m slow, or the Kaggle CPU notebook
 def test_resume_continues_from_the_rolling_checkpoint(tmp_path):
     ck, _, _ = _train(tmp_path, "run", 1, 4, "--resume")  # no checkpoint yet: starts at step 1
     assert ck["step"] == 4 and "scaler" in ck and ck["train_time"] > 0
