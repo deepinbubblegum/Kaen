@@ -134,7 +134,8 @@ def test_one_decoder_serves_many_prompts(graph, trained):
     prompts.append(trained.pattern[torch.arange(12) % 7][None].to(dev))
     for kw in ({}, {"speculative": True, "draft_vocab": shortlist("drop1", trained)},
                {"speculative": True, "min_draft_margin": 1.0}):
-        dec = StaticDecoder(model, N, repetition_penalty=1.3, cuda_graph=graph, **kw)
+        D = 0 if not kw else len(model.mtp)  # max_len: just enough for the longest prompt (30 tokens)
+        dec = StaticDecoder(model, N, repetition_penalty=1.3, cuda_graph=graph, max_len=30 + N + 2 * D + 1, **kw)
         for prompt in prompts + prompts[:1]:
             out = dec(prompt)
             out = out[0] if isinstance(out, tuple) else out

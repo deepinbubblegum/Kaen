@@ -3,7 +3,7 @@ speculative_greedy, without the per-kernel Python launch cost that dominates bat
 AR and speculative use the same engine, so the speed-up between them is a fair one.
 
 Static shapes:
-- KV caches are preallocated [1, H_kv, S, Dh] buffers (S = model.max_seq_len). Each step writes its keys / values
+- KV caches are preallocated [1, H_kv, S, Dh] buffers (S = max_len, default model.max_seq_len). Each step writes its keys / values
   at their absolute positions and attends over all S slots with a mask "slot <= query position", so stale slots
   (rejected drafts, an earlier prompt) are never read and the step's shapes never change.
 - GQA without repeat_interleave: the G query heads that share a KV head are folded into the query length
@@ -40,7 +40,7 @@ class StaticDecoder:
     def __init__(self, model: MTPLM, max_new: int, *, speculative: bool = False, draft_k: int | None = None,
                  repetition_penalty: float = 1.0, draft_vocab: torch.Tensor | None = None,
                  min_draft_prob: float | None = None, min_draft_margin: float | None = None,
-                 dtype: torch.dtype | None = None, cuda_graph: bool | None = None):
+                 dtype: torch.dtype | None = None, cuda_graph: bool | None = None, max_len: int | None = None):
         self.m, self.N, self.pen = model, max_new, repetition_penalty
         dev = self.dev = model.lm_head.weight.device
         self.graph = dev.type == "cuda" if cuda_graph is None else cuda_graph
@@ -54,7 +54,7 @@ class StaticDecoder:
         self.cd = cd = dtype or wdt  # compute dtype of linear layers / attention / KV
         self.hdt = model.tok_emb.weight.dtype  # trunk residual stream
         self.lin_w = {m: m.weight.to(cd) for m in model.modules() if isinstance(m, nn.Linear)}
-        self.V, self.S = model.lm_head.out_features, model.max_seq_len
+        self.V, self.S = model.lm_head.out_features, min(max_len or model.max_seq_len, model.max_seq_len)
         a0 = model.layers[0].attn
         kv = lambda: (torch.zeros(1, a0.n_kv_heads, self.S, a0.head_dim, dtype=cd, device=dev),  # noqa: E731
                       torch.zeros(1, a0.n_kv_heads, self.S, a0.head_dim, dtype=cd, device=dev))

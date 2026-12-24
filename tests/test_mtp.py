@@ -61,6 +61,19 @@ def test_trunk_init_matches_ar_baseline():
         torch.testing.assert_close(mtp[k], v, rtol=0, atol=0)
 
 
+def test_scaled_residual_init():
+    """Only attn.out / mlp.w_down (trunk and MTP blocks) shrink by 1/sqrt(2 n_layers); same seed, same draws, so the
+    AR and MTP trunks still start identical."""
+    base, scaled, ar = tiny(), tiny(scaled_residual_init=True), tiny(0, scaled_residual_init=True)
+    f = (2 * len(base.layers)) ** -0.5
+    for (name, a), (_, b) in zip(base.named_parameters(), scaled.named_parameters()):
+        torch.testing.assert_close(b, a * f if name.endswith(("attn.out.weight", "mlp.w_down.weight")) else a,
+                                   rtol=0, atol=0)
+    assert any(n.startswith("mtp.") and n.endswith("mlp.w_down.weight") for n, _ in scaled.named_parameters())
+    for (_, a), (_, b) in zip(ar.named_parameters(), scaled.named_parameters()):
+        assert torch.equal(a, b)
+
+
 @pytest.mark.parametrize("depth", [1, 2, D])
 def test_mtp_heads_are_causal(depth):
     model = tiny(depth).eval()

@@ -175,7 +175,7 @@ class MTPLM(nn.Module):
     def __init__(self, vocab_size: int, d_model: int, n_layers: int, n_heads: int, n_kv_heads: int,
                  max_seq_len: int = 1024, tie_weights: bool = True, mtp_depth: int = 0, mtp_lambda: float = 0.3,
                  ce_chunk: int = 2048, qk_norm: bool = False, grad_checkpoint: bool = False,
-                 ce_backend: str = "auto", mtp_ce_frac: float = 1.0):
+                 ce_backend: str = "auto", mtp_ce_frac: float = 1.0, scaled_residual_init: bool = False):
         super().__init__()
         self.tok_emb = nn.Embedding(vocab_size, d_model)
         self.layers = nn.ModuleList(TransformerBlock(d_model, n_heads, 0.0, max_seq_len, n_kv_heads, qk_norm)
@@ -189,6 +189,11 @@ class MTPLM(nn.Module):
         self.mtp = nn.ModuleList(MTPModule(d_model, n_heads, n_kv_heads, max_seq_len, qk_norm)
                                  for _ in range(mtp_depth))
         _init_weights(self.mtp)
+        if scaled_residual_init:  # GPT-2: residual projections start at std 0.02 / sqrt(2 n_layers); a rescale, no RNG
+            with torch.no_grad():
+                for blk in [*self.layers, *(m.block for m in self.mtp)]:
+                    blk.attn.out.weight.mul_((2 * n_layers) ** -0.5)
+                    blk.mlp.w_down.weight.mul_((2 * n_layers) ** -0.5)
         self.mtp_lambda = mtp_lambda
         self.max_seq_len = max_seq_len
         self.ce_chunk = ce_chunk  # 0 = plain CE (keeps every head's [B*T, V] fp32 logits for backward)

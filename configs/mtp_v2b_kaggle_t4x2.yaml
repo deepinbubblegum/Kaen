@@ -1,0 +1,53 @@
+# Kaen-MTP v2-B on Kaggle GPU T4 x2 (fast track, P2c_fast): deep & narrow at about the 22M budget of
+# configs/mtp_mini_kaggle_t4x2.yaml - d 256, 16 layers, 4 heads (head_dim 64), 2 KV heads, QK-norm, and
+# GPT-2 scaled residual init (attn.out / mlp.w_down at std 0.02 / sqrt(2 * 16)). Same data, batch, D=2,
+# mtp_ce_frac 0.5 and WSD 1.5e-3 schedule as v1, so P1 and P2c_fast differ only in the model shape / init.
+# AR baseline: --set model.mtp_depth=0. notebooks/kaen_mtp_kaggle.ipynb (PHASE "P2c_fast") runs both, then decoding.
+model:
+  vocab_size: 32768
+  d_model: 256
+  n_layers: 16
+  n_heads: 4
+  n_kv_heads: 2
+  qk_norm: true
+  scaled_residual_init: true
+  max_seq_len: 1024
+  tie_weights: true
+  block_size: null
+  mtp_depth: 2                  # MTP heads for t+2, t+3
+  mtp_lambda: 0.3               # loss = main + 0.3 * mean(MTP losses)
+  ce_chunk: 2048                # custom_chunked chunk / eval chunk (0 = plain CE)
+  ce_backend: auto              # auto = liger if liger-kernel is installed (Linux + CUDA), else custom_chunked
+  mtp_ce_frac: 0.5              # training: CE on a random fraction of each MTP head's positions (main: always all)
+
+data:
+  train_bin: data/train.bin
+  val_bin: data/val.bin
+  synthetic: false
+
+train:
+  seed: 1337
+  seq_len: 256
+  batch_size: 32                # rows per forward per GPU: 32 x 256 = 8,192 tokens/step (DDP: 16 x 2 GPUs);
+  grad_accum: 1                 # the batch the lr / WSD settings were tuned at
+  max_steps: 4500               # 0.94 epoch of train.bin (39.2M tokens = 4,764 steps of 32 x 257-token rows)
+  lr: 1.5e-3                    # AR 1500-step sweep (full val): wsd 1.5e-3 4.721, wsd 1e-3 4.760, cosine 1e-3 5.052
+  min_lr: 1.5e-4
+  warmup_steps: 150
+  schedule: wsd                 # wsd: constant, then linear to min_lr over the last decay_frac | cosine to min_lr
+  decay_frac: 0.2               # wsd only
+  weight_decay: 0.1
+  betas: [0.9, 0.95]
+  grad_clip: 1.0
+  amp_dtype: auto               # T4 (sm_75, no native bf16) -> fp16 + GradScaler; bf16 on Ampere+
+  compile: false                # untested on T4; off (22M gains don't pay the per-session compile time)
+  compile_mode: default         # or reduce-overhead (CUDA graphs)
+  fused_adamw: true             # used only when every param is a CUDA float tensor
+  mtp_start_frac: 0.0           # AR-then-MTP: AR-only for the first fraction of steps (0.7 lost to D=2 f0.5)
+  log_every: 50
+  eval_every: 1500              # full val (1,457 rows; sharded over the GPUs under DDP): 1500, 3000, 4500
+  eval_steps: [3600]            # + the end of the constant-lr phase (WSD decays over steps 3601..4500)
+  save_steps: []                # extra weights-only ckpt_{step}.pt (also evaluated there; no resume)
+  save_every: 500               # rolling out_dir/ckpt.pt (one file, ~310 MB at 22M with AdamW state) for --resume
+  eval_batches: 20              # unused by MTPLM runs (they eval every val row); block-parallel and --draws only
+  out_dir: /kaggle/working/checkpoints/mtp_v2b_kaggle_t4x2
