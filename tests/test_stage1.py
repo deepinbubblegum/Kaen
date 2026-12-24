@@ -144,3 +144,22 @@ def test_tokenizer_trains_and_roundtrips():
     # pre-tokenizer isolates digits, Thai runs and indentation
     pieces = [p for p, _ in tok.backend_tokenizer.pre_tokenizer.pre_tokenize_str("x = 123")]
     assert "1" in pieces[-3] and "3" in pieces[-1]
+
+
+def test_streaming_encode_is_lossless(tmp_path):
+    pytest.importorskip("transformers")
+    from array import array
+
+    import train_tokenizer as tt
+
+    tok = tt.train(list(tt.SAMPLES.values()) * 50, vocab_size=400, min_frequency=1)
+    text = "".join(f"{v}\n" for v in tt.SAMPLES.values()) * 20
+    src = tmp_path / "corpus.txt"
+    src.write_text(text, encoding="utf-8", newline="")
+    out = tmp_path / "train.bin"
+    n = tt.encode_to_bin(tok, [str(src)], str(out), chunk_chars=300, batch_chunks=3)  # many small chunks
+    ids = array("H")
+    ids.frombytes(out.read_bytes())
+    assert len(ids) == n and ids[-1] == tok.eos_token_id
+    decoded = tok.decode(list(ids[:-1]), skip_special_tokens=False, clean_up_tokenization_spaces=False)
+    assert decoded == text

@@ -54,11 +54,9 @@ def build_tokenizer() -> Tokenizer:
     return tok
 
 
-def iter_files(files: list[str], chunk_chars: int = 1 << 20) -> Iterator[str]:
+def iter_files(files: list[str]) -> Iterator[str]:
     for path in files:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            while chunk := f.read(chunk_chars):
-                yield chunk
+        yield from iter_line_chunks(path)
 
 
 def train(texts: Iterable[str], vocab_size: int = VOCAB_SIZE, min_frequency: int = 2) -> PreTrainedTokenizerFast:
@@ -70,8 +68,15 @@ def train(texts: Iterable[str], vocab_size: int = VOCAB_SIZE, min_frequency: int
         initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
         show_progress=True,
     )
-    tok.train_from_iterator(texts, trainer=trainer)
+    # Special-token strings (e.g. the "<|eos|>" doc separator) must not be learned as BPE merges.
+    tok.train_from_iterator((strip_special(t) for t in texts), trainer=trainer)
     return wrap(tok)
+
+
+def strip_special(text: str) -> str:
+    for special in SPECIAL_TOKENS:
+        text = text.replace(special, " ")
+    return text
 
 
 def wrap(tok: Tokenizer) -> PreTrainedTokenizerFast:
@@ -100,19 +105,52 @@ def sanity_check(tokenizer: PreTrainedTokenizerFast, samples: dict[str, str] = S
     return ratios
 
 
-def encode_to_bin(tokenizer: PreTrainedTokenizerFast, files: list[str], out_path: str) -> int:
-    """Encode files into a flat uint16 token stream, one <|eos|> after each file."""
+def iter_line_chunks(path: str, chunk_chars: int = 1 << 20) -> Iterator[str]:
+    """Yield ~chunk_chars pieces of a file, split only at line ends, so RAM stays bounded."""
+    buf, size = [], 0
+    with open(path, encoding="utf-8", errors="replace", newline="") as f:
+        for line in f:
+            buf.append(line)
+            size += len(line)
+            if size >= chunk_chars:
+                yield "".join(buf)
+                buf, size = [], 0
+    if buf:
+        yield "".join(buf)
+
+
+def encode_to_bin(tokenizer: PreTrainedTokenizerFast, files: list[str], out_path: str,
+                  chunk_chars: int = 1 << 20, batch_chunks: int = 16) -> int:
+    """Stream files into a flat uint16 token stream, one <|eos|> after each file.
+
+    Files are read in line-aligned chunks and encoded in parallel batches; peak RAM is about
+    chunk_chars * batch_chunks characters regardless of file size.
+    """
     assert len(tokenizer) <= 1 << 16, "vocab does not fit uint16"
     eos = tokenizer.eos_token_id
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     total = 0
+
+    def flush(batch: list[str], out) -> int:
+        n = 0
+        for ids in tokenizer(batch, add_special_tokens=False)["input_ids"]:
+            array("H", ids).tofile(out)  # native byte order (little-endian on x86/ARM)
+            n += len(ids)
+        return n
+
     with open(out_path, "wb") as out:
         for path in files:
-            # shortcut: reads each file whole into RAM; switch to chunked/parallel encoding for multi-GB files.
-            with open(path, encoding="utf-8", errors="replace") as f:
-                ids = tokenizer.encode(f.read(), add_special_tokens=False) + [eos]
-            array("H", ids).tofile(out)  # native byte order (little-endian on x86/ARM)
-            total += len(ids)
+            batch = []
+            for chunk in iter_line_chunks(path, chunk_chars):
+                batch.append(chunk)
+                if len(batch) == batch_chunks:
+                    total += flush(batch, out)
+                    batch = []
+            if batch:
+                total += flush(batch, out)
+            array("H", [eos]).tofile(out)
+            total += 1
+            print(f"  encoded {path} ({total:,} tokens so far)")
     print(f"wrote {total:,} tokens to {out_path}")
     return total
 

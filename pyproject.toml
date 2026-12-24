@@ -11,6 +11,7 @@ dependencies = ["torch>=2.4", "pyyaml", "tokenizers>=0.19", "transformers>=4.40"
 
 [project.optional-dependencies]
 dev = ["pytest"]
+data = ["datasets"]
 
 [tool.setuptools.packages.find]
 include = ["kaen*"]
