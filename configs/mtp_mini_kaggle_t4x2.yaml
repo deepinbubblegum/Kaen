@@ -1,0 +1,54 @@
+# Kaen-MTP mini on Kaggle GPU T4 x2 (Turing sm_75, 16 GB each, no native bf16): the main MTP spec of
+# configs/mtp_mini_fast.yaml (22M trunk, D=2, mtp_ce_frac 0.5, WSD 1.5e-3 / decay 0.2) for 4,500 steps, with fp16 +
+# GradScaler and DDP over both GPUs. The AR baseline is the same file with --set model.mtp_depth=0. Run with
+# notebooks/kaen_mtp_kaggle.ipynb, or:
+#   torchrun --standalone --nproc_per_node=2 scripts/train_ar_baseline.py --config configs/mtp_mini_kaggle_t4x2.yaml \
+#     --resume --set data.train_bin=... data.val_bin=... train.out_dir=...  [model.mtp_depth=0]
+# Disk (/kaggle/working: 20 GB): one rolling ckpt.pt per run (~310 MB MTP, ~265 MB AR, with AdamW state for --resume);
+# save_steps adds weights-only ckpt_{step}.pt (~100 MB each).
+model:
+  vocab_size: 32768
+  d_model: 384
+  n_layers: 6
+  n_heads: 6
+  n_kv_heads: 2
+  max_seq_len: 1024
+  tie_weights: true
+  block_size: null
+  mtp_depth: 2                  # MTP heads for t+2, t+3
+  mtp_lambda: 0.3               # loss = main + 0.3 * mean(MTP losses)
+  ce_chunk: 2048                # custom_chunked chunk / eval chunk (0 = plain CE)
+  ce_backend: auto              # auto = liger if liger-kernel is installed (Linux + CUDA), else custom_chunked
+  mtp_ce_frac: 0.5              # training: CE on a random fraction of each MTP head's positions (main: always all)
+
+data:
+  train_bin: data/train.bin
+  val_bin: data/val.bin
+  synthetic: false
+
+train:
+  seed: 1337
+  seq_len: 256
+  batch_size: 16                # rows per forward per GPU: 16 x 1 accum x 2 GPUs x 256 = 8,192 tokens/step,
+  grad_accum: 1                 # the same global batch as the Windows 1-GPU runs (32 rows), so lr / WSD carry over
+  max_steps: 4500               # 1,500-step bf16 1-GPU references: MTP checkpoints/mtp_d2_f05_wsd 4.674, AR 4.721
+  lr: 1.5e-3                    # AR 1500-step sweep (full val): wsd 1.5e-3 4.721, wsd 1e-3 4.760, cosine 1e-3 5.052
+  min_lr: 1.5e-4
+  warmup_steps: 150
+  schedule: wsd                 # wsd: constant, then linear to min_lr over the last decay_frac | cosine to min_lr
+  decay_frac: 0.2               # wsd only
+  weight_decay: 0.1
+  betas: [0.9, 0.95]
+  grad_clip: 1.0
+  amp_dtype: auto               # T4 (sm_75, no native bf16) -> fp16 + GradScaler; bf16 on Ampere+
+  compile: false                # untested on T4 + DDP; leave off for the first runs
+  compile_mode: default         # or reduce-overhead (CUDA graphs)
+  fused_adamw: true             # used only when every param is a CUDA float tensor
+  mtp_start_frac: 0.0           # AR-then-MTP: AR-only for the first fraction of steps (0.7 lost to D=2 f0.5)
+  log_every: 50
+  eval_every: 1500              # full val (1,457 rows), sharded over the 2 GPUs and all-reduced: 1500, 3000, 4500
+  eval_steps: [3600]            # + the end of the constant-lr phase (WSD decays over steps 3601..4500)
+  save_steps: []                # extra weights-only ckpt_{step}.pt (also evaluated there; no resume)
+  save_every: 500               # rolling out_dir/ckpt.pt (one file, ~310 MB at 22M with AdamW state) for --resume
+  eval_batches: 20              # unused by MTPLM runs (they eval every val row); block-parallel and --draws only
+  out_dir: /kaggle/working/checkpoints/mtp_mini_kaggle_t4x2
