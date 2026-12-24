@@ -1,0 +1,322 @@
+"""Kaen-MTP: a causal LM with DeepSeek-V3 style sequential multi-token prediction (MTP), plus lossless
+self-speculative greedy decoding that uses the MTP modules as the drafter.
+
+Main model:  t_i -> trunk -> h^0_i -> lm_head(norm(h^0_i)) predicts t_{i+1}.
+MTP module k = 1..D, chained:
+    h'^k_i = W_k [RMSNorm(h^{k-1}_i); RMSNorm(Emb(t_{i+k}))] -> one causal TransformerBlock -> h^k_i
+    lm_head(norm_k(h^k_i)) predicts t_{i+k+1}
+Embedding and output head are shared with the main model. Loss = L_main + mtp_lambda * mean_k L_k.
+
+Self-speculative greedy decoding: at the last committed position n the main model has already chosen t_{n+1};
+the MTP chain at position n drafts t_{n+2} .. t_{n+1+D}; one main forward over [t_{n+1}, drafts] checks
+them. The longest draft prefix equal to the main model's own greedy choice is kept, plus the main model's
+next token, so the output is token for token the plain AR greedy output.
+"""
+from __future__ import annotations
+
+import functools
+import sys
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+from ..utils.kv_cache import KVCache
+from .blocks import RMSNorm, TransformerBlock
+
+
+def causal_step(blocks, x: torch.Tensor, start: int = 0, cache: KVCache | None = None,
+                grad_checkpoint: bool = False) -> torch.Tensor:
+    """Run `blocks` causally over positions start .. start+T-1. With a cache (holding exactly positions
+    0 .. start-1) the new positions also attend to it, and their keys / values are appended to it.
+    grad_checkpoint: keep only each block's input for backward and recompute the block there."""
+    T = x.shape[1]
+    assert (cache is None and start == 0) or (cache is not None and len(cache) == start)
+    pos = torch.arange(start, start + T, device=x.device)
+    mask = torch.ones(T, start + T, dtype=torch.bool, device=x.device).tril(start) if start and T > 1 else None
+    for l, blk in enumerate(blocks):
+        kw = dict(attn_mask=mask, is_causal=start == 0, position_ids=pos, past_kv=cache.get(l) if start else None,
+                  return_kv=True)
+        x, kv = checkpoint(blk, x, use_reentrant=False, **kw) if grad_checkpoint else blk(x, **kw)
+        if cache is not None:
+            cache.append(l, kv)
+    return x
+
+
+def _init_weights(module: nn.Module) -> None:
+    for m in module.modules():
+        if isinstance(m, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(m.weight, std=0.02)
+
+
+def _mm_f32(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    """out (fp32) = a @ b. On CUDA cuBLAS writes the fp32 result of 16-bit operands directly (no bf16 rounding)."""
+    if a.is_cuda:
+        torch.mm(a, b, out_dtype=torch.float32, out=out)
+    else:  # CPU has no mm(out_dtype=)
+        out.copy_(a @ b)
+
+
+def _addmm_f32(acc: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> None:
+    """acc (fp32) += a @ b, summed in fp32."""
+    if a.is_cuda:
+        torch.addmm(acc, a, b, out_dtype=torch.float32, out=acc)
+    else:
+        acc.add_(a @ b)
+
+
+class _LinearCrossEntropy(torch.autograd.Function):
+    """Sum CE of F.linear(x, weight) vs target (+ count of correct argmaxes) whose gradients for x and weight
+    are computed chunk by chunk inside forward: VRAM holds one [chunk, V] logits block at a time, nothing is
+    kept or rebuilt for backward, and backward only rescales the stored gradients.
+
+    Under 16-bit autocast all three matmuls (logits, dX, dW) take 16-bit operands, with x and weight cast once
+    per call; log-softmax, the loss and the target's p - 1 are fp32, and dX / dW leave the matmul in fp32 (dW
+    summed over chunks in fp32). Without autocast everything stays in x's dtype."""
+
+    @staticmethod
+    def forward(ctx, x, weight, target, chunk: int):
+        dev, N, V = x.device, len(target), weight.shape[0]
+        cd = torch.get_autocast_dtype(dev.type) if torch.is_autocast_enabled(dev.type) else x.dtype
+        with torch.autocast(dev.type, enabled=False):  # dtypes below are explicit
+            xs, ws = x.to(cd), weight.to(cd)
+            grad_x = torch.empty(x.shape, dtype=torch.float32, device=dev)
+            grad_w = torch.zeros(weight.shape, dtype=torch.float32, device=dev)
+            buf = torch.empty(min(chunk, N), V, dtype=cd, device=dev)
+            loss = torch.zeros((), dtype=torch.float32, device=dev)
+            correct = torch.zeros((), dtype=torch.long, device=dev)
+            for i in range(0, N, chunk):
+                xc, tc = xs[i : i + chunk], target[i : i + chunk]
+                logits = xc @ ws.T
+                correct += (logits.argmax(-1) == tc).sum()
+                logp = torch.log_softmax(logits, -1, dtype=torch.float32)
+                logp_t = logp.gather(1, tc[:, None]).squeeze(1)
+                loss -= logp_t.sum()
+                grad = torch.exp(logp, out=buf[: len(tc)])  # softmax, written in the matmul dtype
+                # d(sum CE) / d logits = softmax - onehot; the target entry p_t - 1 = expm1(log p_t), in fp32
+                grad[torch.arange(len(tc), device=dev), tc] = torch.expm1(logp_t).to(cd)
+                _mm_f32(grad, ws, grad_x[i : i + chunk])
+                _addmm_f32(grad_w, grad.T, xc)
+        ctx.save_for_backward(grad_x, grad_w)
+        ctx.dtypes = x.dtype, weight.dtype
+        ctx.mark_non_differentiable(correct)
+        return loss, correct
+
+    @staticmethod
+    def backward(ctx, grad_loss, _grad_correct):
+        grad_x, grad_w = ctx.saved_tensors
+        x_dtype, w_dtype = ctx.dtypes
+        return (grad_x * grad_loss).to(x_dtype), (grad_w * grad_loss).to(w_dtype), None, None
+
+
+@functools.cache
+def liger_ce():
+    """Liger's fused linear + CE (Triton) returning loss and token accuracy, or None if it cannot run here."""
+    if sys.platform != "linux" or not torch.cuda.is_available():
+        return None
+    try:
+        from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss
+    except ImportError:
+        return None
+    return LigerFusedLinearCrossEntropyLoss(return_token_accuracy=True)
+
+
+# Dynamo can't trace liger's autograd Function (fake-tensor error on addmm(out_dtype=), torch 2.11 / liger 0.8.7).
+# Its Triton kernels are fused already, so under torch.compile it runs eagerly between the compiled graphs.
+@torch.compiler.disable
+def _liger_loss_acc(weight: torch.Tensor, x: torch.Tensor, target: torch.Tensor):
+    out = liger_ce()(weight, x, target)
+    return out.loss, out.token_accuracy
+
+
+CE_BACKENDS = ("auto", "liger", "custom_chunked", "plain")
+
+
+@torch.compiler.disable  # traced by torch.compile (torch 2.11) its gradients came out all zero: keep it eager
+def _custom_loss_correct(x: torch.Tensor, weight: torch.Tensor, target: torch.Tensor, chunk: int):
+    return _LinearCrossEntropy.apply(x, weight, target, chunk)
+
+
+class MTPModule(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, n_kv_heads: int, max_seq_len: int, qk_norm: bool = False):
+        super().__init__()
+        self.h_norm, self.e_norm, self.out_norm = RMSNorm(d_model), RMSNorm(d_model), RMSNorm(d_model)
+        self.proj = nn.Linear(2 * d_model, d_model, bias=False)
+        self.block = TransformerBlock(d_model, n_heads, 0.0, max_seq_len, n_kv_heads, qk_norm)
+
+    def forward(self, h: torch.Tensor, e: torch.Tensor, start: int = 0, cache: KVCache | None = None):
+        """h = h^{k-1}, e = Emb(t_{i+k}), both [B, T, d] for positions start.. -> h^k [B, T, d]."""
+        return causal_step([self.block], self.proj(torch.cat([self.h_norm(h), self.e_norm(e)], -1)), start, cache)
+
+
+class MTPLM(nn.Module):
+    """Causal LM + mtp_depth chained MTP modules. mtp_depth = 0 is the plain AR baseline."""
+
+    def __init__(self, vocab_size: int, d_model: int, n_layers: int, n_heads: int, n_kv_heads: int,
+                 max_seq_len: int = 1024, tie_weights: bool = True, mtp_depth: int = 0, mtp_lambda: float = 0.3,
+                 ce_chunk: int = 2048, qk_norm: bool = False, grad_checkpoint: bool = False,
+                 ce_backend: str = "auto", mtp_ce_frac: float = 1.0):
+        super().__init__()
+        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        self.layers = nn.ModuleList(TransformerBlock(d_model, n_heads, 0.0, max_seq_len, n_kv_heads, qk_norm)
+                                    for _ in range(n_layers))
+        self.norm = RMSNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        _init_weights(self)
+        if tie_weights:
+            self.lm_head.weight = self.tok_emb.weight
+        # Built after the trunk's init, so with the same seed the trunk starts identical to the AR baseline.
+        self.mtp = nn.ModuleList(MTPModule(d_model, n_heads, n_kv_heads, max_seq_len, qk_norm)
+                                 for _ in range(mtp_depth))
+        _init_weights(self.mtp)
+        self.mtp_lambda = mtp_lambda
+        self.max_seq_len = max_seq_len
+        self.ce_chunk = ce_chunk  # 0 = plain CE (keeps every head's [B*T, V] fp32 logits for backward)
+        # training CE: liger (Linux + CUDA + liger-kernel) | custom_chunked (_LinearCrossEntropy) | plain;
+        # auto = liger when it can run on the input's device, else custom_chunked
+        assert ce_backend in CE_BACKENDS, f"ce_backend must be one of {CE_BACKENDS}, got {ce_backend!r}"
+        if ce_backend == "liger" and liger_ce() is None:
+            raise RuntimeError("ce_backend='liger' needs Linux, CUDA and the liger-kernel package")
+        self.ce_backend = ce_backend
+        self.mtp_active = True  # False: train / eval the main head only (AR phase of AR-then-MTP)
+        # training only: each MTP head's CE uses a random mtp_ce_frac of its positions (the MTP blocks still run
+        # on all of them); the main head and eval always use every position
+        assert 0.0 < mtp_ce_frac <= 1.0
+        self.mtp_ce_frac = mtp_ce_frac
+        self.grad_checkpoint = grad_checkpoint  # recompute trunk blocks in backward (training only)
+        assert self.lm_head.bias is None
+        self.last: dict = {}  # per-head (loss, acc) of the last forward, detached
+
+    def trunk(self, ids: torch.Tensor, start: int = 0, cache: KVCache | None = None) -> torch.Tensor:
+        """Main-model hidden h^0 (before the final norm) for ids at positions start.."""
+        ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
+        return causal_step(self.layers, self.tok_emb(ids), start, cache, ckpt)
+
+    def mtp_hiddens(self, h0: torch.Tensor, ids: torch.Tensor) -> list[torch.Tensor]:
+        """Chain the MTP modules over whole sequences from position 0: h^k_i uses h^{k-1}_i and token
+        ids[i + k], at every i where both exist. Returns [h^1, .., h^D]."""
+        hs, h = [], h0
+        for k, m in enumerate(self.mtp, 1):
+            L = min(h.shape[1], ids.shape[1] - k)
+            h = m(h[:, :L], self.tok_emb(ids[:, k : k + L]))
+            hs.append(h)
+        return hs
+
+    def ce_kind(self, x: torch.Tensor) -> str:
+        kind = self.ce_backend
+        if kind == "auto":
+            kind = "liger" if x.is_cuda and liger_ce() is not None else "custom_chunked"
+        return "plain" if kind == "custom_chunked" and not self.ce_chunk else kind  # ce_chunk 0 = plain CE
+
+    def head_loss(self, h: torch.Tensor, norm: nn.Module, target: torch.Tensor, frac: float = 1.0):
+        """(mean CE, accuracy) of lm_head(norm(h)) [B, T, d] vs target [B, T], over a random `frac` of the
+        positions (a fixed count, so no sync). In training liger and _LinearCrossEntropy take the logits'
+        gradients chunk by chunk on the spot; without grad (eval, decoding) the logits exist ce_chunk tokens
+        at a time."""
+        h, target = h.flatten(0, 1), target.flatten()
+        if frac < 1.0:
+            keep = torch.randperm(len(target), device=h.device)[: max(1, round(len(target) * frac))]
+            h, target = h[keep], target[keep]
+        x = norm(h)
+        kind = self.ce_kind(x)
+        if kind == "liger" and torch.is_grad_enabled():
+            return _liger_loss_acc(self.lm_head.weight, x, target)
+        if kind == "custom_chunked" and torch.is_grad_enabled():
+            loss, correct = _custom_loss_correct(x, self.lm_head.weight, target, self.ce_chunk)
+        else:
+            step, loss, correct = (self.ce_chunk if kind != "plain" else 0) or len(target), 0, 0
+            for i in range(0, len(target), step):
+                logits, tc = self.lm_head(x[i : i + step]).float(), target[i : i + step]
+                loss = loss + F.cross_entropy(logits, tc, reduction="sum")
+                correct = correct + (logits.argmax(-1) == tc).sum()
+        return loss / len(target), correct / len(target)
+
+    def forward(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """ids [B, T + 1] -> (L_main + mtp_lambda * mean_k L_k, main next-token accuracy)."""
+        T = ids.shape[1] - 1
+        h0 = self.trunk(ids[:, :-1])
+        heads = [(h0, self.norm)]
+        for k, (m, h) in enumerate(zip(self.mtp, self.mtp_hiddens(h0, ids) if self.mtp_active else []), 1):
+            heads.append((h[:, : T - k], m.out_norm))  # position i predicts t_{i+k+1}
+        losses, self.last = [], {}
+        for k, (h, norm) in enumerate(heads):
+            loss, acc = self.head_loss(h, norm, ids[:, k + 1 :], self.mtp_ce_frac if k and self.training else 1.0)
+            self.last["main" if k == 0 else f"mtp{k}"] = (loss.detach(), acc.detach())
+            losses.append(loss)
+        total = losses[0] + self.mtp_lambda * torch.stack(losses[1:]).mean() if len(losses) > 1 else losses[0]
+        return total, self.last["main"][1]
+
+
+def _pick(logits: torch.Tensor, seen: torch.Tensor, penalty: float) -> torch.Tensor:
+    """Greedy choice after a CTRL-style repetition penalty on seen tokens (as generator.apply_repetition_penalty).
+    logits [..., V], seen bool broadcastable to it."""
+    if penalty != 1.0:
+        logits = torch.where(seen, torch.where(logits > 0, logits / penalty, logits * penalty), logits)
+    return logits.argmax(-1)
+
+
+def _seen(tokens: torch.Tensor, vocab: int) -> torch.Tensor:
+    return torch.zeros(vocab, dtype=torch.bool, device=tokens.device).index_fill(0, tokens.flatten(), True)
+
+
+@torch.no_grad()
+def ar_greedy(model: MTPLM, prompt: torch.Tensor, max_new: int, repetition_penalty: float = 1.0) -> torch.Tensor:
+    """Plain KV-cached greedy decoding with the main model. prompt [1, P] -> [1, max_new] (no EOS stop).
+    repetition_penalty != 1 penalizes every token already in the prompt or the output."""
+    V = model.lm_head.out_features
+    cache, seen = KVCache(len(model.layers)), _seen(prompt, V)
+    h = model.trunk(prompt, 0, cache)
+    out = [_pick(model.lm_head(model.norm(h[:, -1:])), seen, repetition_penalty)]
+    for _ in range(max_new - 1):
+        seen = seen.index_fill(0, out[-1].flatten(), True)
+        out.append(_pick(model.lm_head(model.norm(model.trunk(out[-1], len(cache), cache))), seen,
+                         repetition_penalty))
+    return torch.cat(out, dim=1)
+
+
+@torch.no_grad()
+def speculative_greedy(model: MTPLM, prompt: torch.Tensor, max_new: int, draft_k: int | None = None,
+                       repetition_penalty: float = 1.0) -> tuple[torch.Tensor, dict]:
+    """Greedy decoding where the first draft_k MTP modules (default: all) draft draft_k tokens and one main
+    forward verifies them. Same repetition_penalty rule as ar_greedy, applied to drafts and checks alike.
+
+    Returns ([1, max_new] tokens, equal to ar_greedy, and stats): stats["accepted"][s] = drafts kept by
+    main forward s (tokens committed by it = that + 1); stats["drafts"][s] = (known tokens, drafts).
+    """
+    mods = model.mtp[: len(model.mtp) if draft_k is None else draft_k]
+    D, P, V, pen = len(mods), prompt.shape[1], model.lm_head.out_features, repetition_penalty
+    assert P + max_new + D <= model.max_seq_len, "RoPE table too short for prompt + max_new + drafts"
+    main, caches = KVCache(len(model.layers)), [KVCache(1) for _ in range(D)]
+    h0 = model.trunk(prompt, 0, main)
+    # hid[k] = h^k at the positions whose inputs are all real tokens (cached), so no draft can change them
+    hid = [h0] + [h0[:, :0]] * D
+    seen = _seen(prompt, V)  # tokens of prompt + committed output
+    seq, p = prompt, _pick(model.lm_head(model.norm(h0[:, -1:])), seen, pen)  # p = t_{n+1}, main's choice
+    stats = {"accepted": [], "drafts": []}
+    while seq.shape[1] - P + 1 < max_new:
+        n = seq.shape[1] - 1
+        toks, drafts, prev = torch.cat([seq, p], 1), [], hid[0]  # prev = h^{k-1} at positions 0..n
+        dseen = seen.index_fill(0, p.flatten(), True)
+        for k, (m, cache) in enumerate(zip(mods, caches), 1):
+            c = len(cache)
+            ext = torch.cat([toks, *drafts], 1)  # t_0 .. t_{n+k}
+            hk = m(prev[:, c:], model.tok_emb(ext[:, c + k : n + 1 + k]), c, cache)  # h^k at positions c..n
+            keep = max(n + 2 - k - c, 0)  # positions <= n+1-k read only real tokens: keep those cached
+            cache.crop(c + keep)
+            hid[k] = torch.cat([hid[k], hk[:, :keep]], 1)
+            prev = torch.cat([hid[k], hk[:, keep:]], 1)
+            drafts.append(_pick(model.lm_head(m.out_norm(hk[:, -1:])), dseen, pen))  # draft for t_{n+1+k}
+            dseen = dseen.index_fill(0, drafts[-1].flatten(), True)
+        v_in = torch.cat([p, *drafts], 1)  # t_{n+1}, drafts for t_{n+2} .. t_{n+1+D}
+        hv = model.trunk(v_in, n + 1, main)
+        seen_j = seen | (F.one_hot(v_in[0], V).cumsum(0) > 0)  # [D+1, V]: history of each checked position
+        g = _pick(model.lm_head(model.norm(hv))[0], seen_j, pen)[None]  # main's choice for t_{n+2} .. t_{n+2+D}
+        a = int((g[:, :D] == v_in[:, 1:]).int().cumprod(1).sum())
+        seq, seen = torch.cat([seq, v_in[:, : a + 1]], 1), seen_j[a]
+        main.crop(n + 2 + a)
+        hid[0] = torch.cat([hid[0], hv[:, : a + 1]], 1)
+        p = g[:, a : a + 1]
+        stats["accepted"].append(a)
+        stats["drafts"].append((toks, v_in[:, 1:]))
+    return torch.cat([seq[:, P:], p], 1)[:, :max_new], stats

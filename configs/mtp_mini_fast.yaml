@@ -1,0 +1,50 @@
+# Kaen-MTP mini, main MTP config (native Windows CUDA): the 22M trunk + 2 MTP modules (t+2, t+3) whose CE uses
+# half of the positions. At 1500 steps it matched D=3 with every position (checkpoints/mtp_d2_f05 vs mtp_mini_1500:
+# val 4.985 vs 4.988 full val, 2.16 vs 2.13 tokens/forward) at 0.21 vs 0.335 s/step. Same data / seed as the
+# 1500-step runs; its own out_dir, so those results stay as they are.
+model:
+  vocab_size: 32768
+  d_model: 384
+  n_layers: 6
+  n_heads: 6
+  n_kv_heads: 2
+  max_seq_len: 1024
+  tie_weights: true
+  block_size: null
+  mtp_depth: 2                  # MTP heads for t+2, t+3
+  mtp_lambda: 0.3               # loss = main + 0.3 * mean(MTP losses)
+  ce_chunk: 2048                # custom_chunked chunk / eval chunk (0 = plain CE)
+  ce_backend: auto              # auto | liger | custom_chunked | plain (auto = liger on Linux + CUDA, else custom)
+  mtp_ce_frac: 0.5              # training: CE on a random fraction of each MTP head's positions (main: always all)
+
+data:
+  train_bin: data/train.bin
+  val_bin: data/val.bin
+  synthetic: false
+
+train:
+  seed: 1337
+  seq_len: 256
+  batch_size: 32                # rows per forward per rank: 32 x 256 = 8k tokens/step on one GPU
+  grad_accum: 1                 # forwards per optimizer step (per rank)
+  max_steps: 1500
+  lr: 1.5e-3                    # AR 1500-step sweep (full val): wsd 1.5e-3 4.721, wsd 1e-3 4.760, cosine 1e-3 5.052
+  min_lr: 1.5e-4
+  warmup_steps: 150
+  schedule: wsd                 # wsd: constant, then linear to min_lr over the last decay_frac | cosine to min_lr
+  decay_frac: 0.2               # wsd only
+  weight_decay: 0.1
+  betas: [0.9, 0.95]
+  grad_clip: 1.0
+  amp_dtype: auto               # auto (bf16 where native, else fp16 + GradScaler) | bf16 | fp16 | fp32
+  compile: false                # torch.compile the training forward; needs Triton (Linux / WSL2), not on Windows
+  compile_mode: default         # or reduce-overhead (CUDA graphs)
+  fused_adamw: true             # used only when every param is a CUDA float tensor
+  mtp_start_frac: 0.0           # AR-then-MTP: AR-only for the first fraction of steps (0.7 lost to D=2 f0.5)
+  log_every: 50
+  eval_every: 500               # as mtp_mini_1500 / ar_mini_1500, so step 1500 sees the same val batches
+  eval_steps: []                # extra eval steps, e.g. [1780, 2090]
+  save_steps: []                # extra weights-only ckpt_{step}.pt (also evaluated there; no resume)
+  save_every: 0                 # rolling out_dir/ckpt.pt every N steps for --resume (0 = only at the end)
+  eval_batches: 20              # unused by MTPLM runs (they eval every val row); block-parallel and --draws only
+  out_dir: checkpoints/mtp_mini_fast
