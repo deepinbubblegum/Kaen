@@ -206,7 +206,7 @@ def test_fused_chunked_ce_fp16_with_grad_scaler_matches_plain_ce(out_dtype, monk
     plain CE under the same fp16 autocast and scaler, with nothing inf / NaN. out_dtype=False: the fallback for
     a torch without mm(out_dtype=) (fp16 operands multiplied in fp32)."""
     if not out_dtype:
-        monkeypatch.setattr(mtp, "mm_out_dtype_ok", lambda: False)
+        monkeypatch.setattr(mtp, "mm_out_dtype_ok", lambda dtype=None: False)
     torch.backends.cuda.matmul.allow_tf32 = False
     ids = torch.randint(1, V, (3, 30), generator=torch.Generator().manual_seed(5)).cuda()
     runs = []
