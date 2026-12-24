@@ -19,3 +19,5 @@ include = ["kaen*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+addopts = "-m 'not slow'"  # fast suite by default; run the rest with: pytest -m slow
+markers = ["slow: trains in subprocesses (DDP / resume); skipped unless -m slow"]

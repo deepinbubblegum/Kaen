@@ -3,15 +3,17 @@
 Both decoders are greedy with the same CTRL-style --rep-penalty (1.0 = pure greedy, which loops on a small
 model and inflates acceptance), so the speculative output must equal the AR output token for token.
 Prompts: 3 fixed (Thai / English / Python) + --real random contexts (32..256 tokens) from --val-bin,
-grouped by a rough script / code heuristic. Reports per prompt set: lossless, tokens committed per main
-forward (accepted drafts + 1; AR = 1), tok/s (batch 1, fp32, KV cache, median of --repeats) and
-distinct-4 (unique / total 4-grams of the output: near 1 = not looping).
+grouped by a rough script / code heuristic. Reports per prompt set: lossless (prompts whose speculative output
+equals AR, of n: all in fp32; under --amp-dtype fp16 a near-tie may flip a token), tokens committed per main
+forward (accepted drafts + 1; AR = 1), tok/s (batch 1, KV cache, median of --repeats) and distinct-4 (unique /
+total 4-grams of the output: near 1 = not looping).
 
-    python scripts/bench_mtp_decode.py --ckpt checkpoints/mtp_mini_1500/ckpt.pt --draft-k 1 2 3
+    python scripts/bench_mtp_decode.py --ckpt checkpoints/mtp_mini_1500/ckpt.pt --draft-k 1 2 3 [--amp-dtype fp16]
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import statistics
 import sys
@@ -22,6 +24,7 @@ from transformers import PreTrainedTokenizerFast
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from kaen.models.mtp import MTPLM, ar_greedy, speculative_greedy  # noqa: E402
+from kaen.utils.amp import AMP_DTYPES, autocast_dtype  # noqa: E402
 
 PROMPTS = {
     "thai": "กรุงเทพมหานครเป็นเมืองหลวงของประเทศไทย และ",
@@ -62,6 +65,8 @@ def main():
     ap.add_argument("--val-bin", default="data/val.bin")
     ap.add_argument("--repeats", type=int, default=3, help="timed runs per prompt and decoder; median kept")
     ap.add_argument("--cpu", action="store_true")
+    ap.add_argument("--amp-dtype", default="fp32", choices=AMP_DTYPES,
+                    help="decode under autocast: fp16 (T4) / bf16 / auto; fp32 = no autocast (CPU: always fp32)")
     args = ap.parse_args()
 
     device = torch.device("cpu" if args.cpu or not torch.cuda.is_available() else "cuda")
@@ -72,8 +77,11 @@ def main():
     model.to(device).eval()
     tok = PreTrainedTokenizerFast.from_pretrained(args.tokenizer)
     ks = [k for k in args.draft_k if 1 <= k <= len(model.mtp)]
+    amp = autocast_dtype(args.amp_dtype, device)
+    amp_ctx = torch.autocast(device.type, dtype=amp) if amp else contextlib.nullcontext()
     N, pen = args.max_new, args.rep_penalty
-    print(f"[bench] {args.ckpt} | MTP depth {len(model.mtp)} | {device} | {N} new tokens, greedy, "
+    print(f"[bench] {args.ckpt} | MTP depth {len(model.mtp)} | {device} {str(amp or torch.float32)[6:]} | "
+          f"{N} new tokens, greedy, "
           f"repetition penalty {pen}, no EOS stop")
 
     prompts = [(name, tok.encode(text, add_special_tokens=False)) for name, text in PROMPTS.items()]
@@ -90,8 +98,9 @@ def main():
     for k in ks:
         decoders[f"k={k}"] = lambda p, k=k: speculative_greedy(model, p, N, draft_k=k, repetition_penalty=pen)
     warm = torch.tensor([prompts[0][1]], device=device)
-    for fn in decoders.values():
-        fn(warm)
+    with amp_ctx:
+        for fn in decoders.values():
+            fn(warm)
 
     res: dict = {}  # (set, decoder) -> totals
     for set_name, ids in prompts:
@@ -100,16 +109,17 @@ def main():
         for dec, fn in decoders.items():
             times = []
             for _ in range(args.repeats):
-                (out, st), dt = timed(lambda: fn(prompt), device)
+                with amp_ctx:
+                    (out, st), dt = timed(lambda: fn(prompt), device)
                 times.append(dt)
             if ref is None:
                 ref = out
             for key in ((set_name, dec), ("real:all", dec)) if set_name.startswith("real:") else ((set_name, dec),):
-                r = res.setdefault(key, {"n": 0, "time": 0.0, "acc": 0, "steps": 0, "same": True, "d4": 0.0})
+                r = res.setdefault(key, {"n": 0, "time": 0.0, "acc": 0, "steps": 0, "same": 0, "d4": 0.0})
                 r["n"] += 1
                 r["time"] += statistics.median(times)
                 r["d4"] += distinct4(out[0].tolist())
-                r["same"] &= torch.equal(out, ref)
+                r["same"] += torch.equal(out, ref)
                 if st is not None:
                     r["acc"] += sum(st["accepted"])
                     r["steps"] += len(st["accepted"])
@@ -124,7 +134,8 @@ def main():
             r = res[(set_name, dec)]
             tps = r["n"] * N / r["time"]
             tau = 1 + r["acc"] / r["steps"] if r["steps"] else 1.0
-            print(f"{set_name:11} {dec:7} | {r['n']:2d} | {r['d4'] / r['n']:10.2f} | {str(r['same']):8} | "
+            same = f"{r['same']}/{r['n']}"  # (no nested f-string: Python 3.11 on Kaggle)
+            print(f"{set_name:11} {dec:7} | {r['n']:2d} | {r['d4'] / r['n']:10.2f} | {same:>8} | "
                   f"{tau:10.2f} | {tps:6.1f} | {tps / ar_tps:6.2f}x")
 
 

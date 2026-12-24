@@ -50,20 +50,38 @@ def _init_weights(module: nn.Module) -> None:
             nn.init.normal_(m.weight, std=0.02)
 
 
+@functools.cache
+def mm_out_dtype_ok() -> bool:
+    """CUDA torch.mm / addmm take out_dtype=fp32 for fp16 operands (PyTorch 2.8+); probed once on tiny tensors."""
+    a = torch.ones(2, 2, dtype=torch.float16, device="cuda")
+    try:
+        torch.mm(a, a, out_dtype=torch.float32)
+        torch.addmm(torch.zeros(2, 2, device="cuda"), a, a, out_dtype=torch.float32)
+        return True
+    except (TypeError, RuntimeError):
+        return False
+
+
+def _matmul_fallback(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """a @ b without out_dtype (CPU, or CUDA torch < 2.8). fp16 multiplies in fp32: the CE gradients here are
+    unscaled, so a fp16 product (max 65504) can overflow on a same-sign activation and GradScaler can't help."""
+    return a.float() @ b.float() if a.dtype == torch.float16 else a @ b
+
+
 def _mm_f32(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
     """out (fp32) = a @ b. On CUDA cuBLAS writes the fp32 result of 16-bit operands directly (no bf16 rounding)."""
-    if a.is_cuda:
+    if a.is_cuda and mm_out_dtype_ok():
         torch.mm(a, b, out_dtype=torch.float32, out=out)
-    else:  # CPU has no mm(out_dtype=)
-        out.copy_(a @ b)
+    else:
+        out.copy_(_matmul_fallback(a, b))
 
 
 def _addmm_f32(acc: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> None:
     """acc (fp32) += a @ b, summed in fp32."""
-    if a.is_cuda:
+    if a.is_cuda and mm_out_dtype_ok():
         torch.addmm(acc, a, b, out_dtype=torch.float32, out=acc)
     else:
-        acc.add_(a @ b)
+        acc.add_(_matmul_fallback(a, b))
 
 
 class _LinearCrossEntropy(torch.autograd.Function):
