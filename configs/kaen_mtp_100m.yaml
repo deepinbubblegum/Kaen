@@ -1,0 +1,41 @@
+# Kaen-MTP 100M v1 (deep & narrow): 20 x d576 trunk (~89.7M with the tied 32k embedding) + 3 chained MTP
+# modules (~4.2M each) = ~102M params. Same data / tokenizer as the 22M runs (configs/mtp_mini.yaml).
+#   python scripts/train_ar_baseline.py --config configs/kaen_mtp_100m.yaml
+model:
+  vocab_size: 32768
+  d_model: 576
+  n_layers: 20
+  n_heads: 9                    # head_dim 64
+  n_kv_heads: 3                 # GQA 3:1
+  # d_ff 1536 (SwiGLU) is the block default for d576: 8/3 * 576 rounded up to a multiple of 64
+  max_seq_len: 2048             # RoPE table; train.seq_len may go up to this
+  tie_weights: true
+  block_size: null
+  qk_norm: true                 # per-head RMSNorm on q, k before RoPE / SDPA
+  mtp_depth: 3                  # MTP heads for t+2, t+3, t+4
+  mtp_lambda: 0.3               # loss = main + 0.3 * mean(MTP losses)
+  ce_chunk: 2048                # fused linear + CE, 2048 tokens at a time (0 = plain CE)
+  grad_checkpoint: false        # true: recompute trunk blocks in backward, ~8% slower; for batch_size 16+ (6.2G at 16)
+
+data:
+  train_bin: data/train.bin     # ~39M tokens today: ~600 steps per epoch at 64k tokens/step
+  val_bin: data/val.bin
+  synthetic: false
+
+train:
+  seed: 1337
+  seq_len: 1024
+  batch_size: 8                 # rows per forward. RTX 3060 smoke test (D=3): 7.7 s/step, peak 9.3/9.7G; 16 OOMs
+  grad_accum: 8                 # 8 x 8 x 1024 = 64k tokens/step
+  max_steps: 10000
+  lr: 6.0e-4
+  min_lr: 6.0e-5
+  warmup_steps: 500
+  weight_decay: 0.1
+  betas: [0.9, 0.95]
+  grad_clip: 1.0
+  bf16: true
+  log_every: 20
+  eval_every: 500
+  eval_batches: 20
+  out_dir: checkpoints/kaen_mtp_100m

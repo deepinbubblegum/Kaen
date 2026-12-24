@@ -1,0 +1,52 @@
+# Stage 2 mini on the small Stage 1 (64 codes, 3 concept levels): same fast loop as stage2_kaen_mini.yaml
+stage1:
+  checkpoint: checkpoints/stage1_small/ckpt.pt
+  model: null                              # filled from the checkpoint
+
+model:
+  vocab_size: 32768
+  d_model: 384
+  n_layers: 6
+  n_heads: 6
+  n_kv_heads: 2                            # GQA
+  block_size: 32
+  level_schedule: [1, 4, 16]              # must match the Stage 1 checkpoint
+  max_seq_len: 1024
+  dropout: 0.0
+  attn_backend: sdpa
+  tie_weights: true
+  pad_token_id: 0
+  level_loss_weights: [1.0, 1.0, 1.0, 2.0]
+  token_ar: false                          # option A: tokens written left to right inside each block
+
+data:
+  train_bin: data/train.bin
+  val_bin: data/val.bin
+  mask_bin: null
+  val_mask_bin: null
+  synthetic: false
+  concepts_train: data/train.s1small.concepts.pt   # precomputed Stage 1 codes (scripts/encode_concepts.py); null = encode per batch
+  concepts_val: data/val.s1small.concepts.pt
+
+train:
+  seed: 1337
+  seq_blocks: 8                            # blocks per sequence: 8 x 32 = 256 tokens (+424 active slots)
+  random_prefix: true
+  batch_size: 32
+  grad_accum: 1                            # 32 x 256 = 8k block tokens/step
+  max_steps: 1500
+  lr: 1.0e-3
+  min_lr: 1.0e-4
+  warmup_steps: 150
+  weight_decay: 0.1
+  betas: [0.9, 0.95]
+  grad_clip: 1.0
+  concept_dropout_probs: [0.30, 0.30, 0.20, 0.20]   # P(token level uses concept levels 1..k), k = 0..3
+  concept_sample_prob: 0.0                 # scheduled sampling: P(a block's concept inputs = model's own predictions)
+  bf16: true
+  init_from: null
+  log_every: 50
+  eval_every: 500
+  eval_batches: 10
+  save_every: 500
+  out_dir: checkpoints/stage2_mini_s1small
