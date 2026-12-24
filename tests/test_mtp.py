@@ -90,13 +90,23 @@ def test_mtp_loss_reports_every_head_and_learns(trained):
     assert all(acc > 0.9 for _, acc in trained.last.values())
 
 
-def reference_drafts(model: MTPLM, toks: torch.Tensor) -> torch.Tensor:
-    """Drafts from full recomputation (the training-time path): toks = committed tokens + pending t_{n+1}."""
+def reference_drafts(model: MTPLM, toks: torch.Tensor, penalty: float = 1.0,
+                     ids: torch.Tensor | None = None) -> torch.Tensor:
+    """Drafts from full recomputation (the training-time path): toks = committed tokens + pending t_{n+1}.
+    penalty: on every token of toks and the earlier drafts (as generator.apply_repetition_penalty); ids: the
+    draft shortlist (the best listed token after the penalty)."""
+    from kaen.models.generator import apply_repetition_penalty
     n, drafts = toks.shape[1] - 2, []
     h0 = model.trunk(toks[:, : n + 1])
-    for k in range(1, D + 1):
-        hk = model.mtp_hiddens(h0, torch.cat([toks, *drafts], 1))[k - 1]
-        drafts.append(model.lm_head(model.mtp[k - 1].out_norm(hk[:, -1:])).argmax(-1))
+    for k in range(1, len(model.mtp) + 1):
+        ext = torch.cat([toks, *drafts], 1)
+        hk = model.mtp_hiddens(h0, ext)[k - 1]
+        logits = apply_repetition_penalty(model.lm_head(model.mtp[k - 1].out_norm(hk[:, -1:])), ext, penalty)
+        if ids is not None:
+            listed = torch.zeros(logits.shape[-1], dtype=torch.bool)
+            listed[ids] = True
+            logits = logits.masked_fill(~listed, float("-inf"))
+        drafts.append(logits.argmax(-1))
     return torch.cat(drafts, 1)
 
 
@@ -264,6 +274,124 @@ def test_speculative_greedy_with_draft_k_and_penalty_is_lossless(draft_k, penalt
     assert max(stats["accepted"]) <= draft_k
     if which == "trained" and penalty == 1.0:
         assert max(stats["accepted"]) == draft_k
+
+
+def draft_ids(kind: str, model: MTPLM) -> torch.Tensor | None:
+    """Draft shortlists for the tests: None (full head), every id in a random order, a random half, or the half
+    of the vocabulary that misses the periodic model's pattern (its drafts can then never be accepted)."""
+    perm = torch.randperm(V, generator=torch.Generator().manual_seed(5))
+    if kind == "permuted":
+        return perm
+    if kind == "half":
+        return perm[: V // 2]
+    if kind == "no_pattern":
+        return torch.tensor([t for t in perm.tolist() if t not in set(model.pattern.tolist())][: V // 2])
+    return None
+
+
+STOPS = {"none": {}, "prob": {"min_draft_prob": 0.9}, "margin": {"min_draft_margin": 2.0},
+         "both": {"min_draft_prob": 0.5, "min_draft_margin": 1.0}}
+
+
+@pytest.mark.parametrize("vocab", ["full", "permuted", "half", "no_pattern"])
+@pytest.mark.parametrize("stop", list(STOPS))
+@pytest.mark.parametrize("penalty", [1.0, 1.3])
+@pytest.mark.parametrize("which", ["random", "trained"])
+def test_shortlist_and_dynamic_depth_are_lossless(vocab, stop, penalty, which, trained):
+    model = tiny().eval() if which == "random" else trained
+    prompt = (torch.randint(1, V, (1, 6), generator=torch.Generator().manual_seed(3)) if which == "random"
+              else trained.pattern[torch.arange(6) % 7][None])
+    ids = draft_ids(vocab, trained)
+    out, stats = speculative_greedy(model, prompt, 50, repetition_penalty=penalty, draft_vocab=ids, **STOPS[stop])
+    assert torch.equal(out, ar_greedy(model, prompt, 50, repetition_penalty=penalty))
+    for a, (_, drafts) in zip(stats["accepted"], stats["drafts"]):
+        assert 1 <= drafts.shape[1] <= D and a <= drafts.shape[1]
+        assert stop != "none" or drafts.shape[1] == D
+        if ids is not None:
+            assert set(drafts.flatten().tolist()) <= set(ids.tolist())
+    mean = sum(stats["accepted"]) / len(stats["accepted"])
+    if which == "trained" and penalty == 1.0 and vocab in ("full", "permuted") and stop == "none":
+        assert mean > 2
+    if which == "trained" and vocab == "no_pattern":
+        assert mean == 0
+
+
+@pytest.mark.parametrize("which", ["random", "trained", "qk_norm"])
+@pytest.mark.parametrize("seed", [0, 1])
+def test_dynamic_depth_drafts_match_full_recompute_after_skipped_modules(which, seed, trained, monkeypatch):
+    """Stops forced at random: modules skipped for a few steps catch their caches up and still draft exactly
+    what the training-time computation gives."""
+    model = {"random": lambda: tiny().eval(), "trained": lambda: trained,
+             "qk_norm": lambda: tiny(qk_norm=True).eval()}[which]()
+    gen = torch.Generator().manual_seed(seed)
+    monkeypatch.setattr(mtp.DraftHead, "low_confidence", staticmethod(lambda *_: bool(torch.rand(1, generator=gen) < 0.4)))
+    prompt = trained.pattern[torch.arange(9) % 7][None]
+    out, stats = speculative_greedy(model, prompt, 60, min_draft_prob=0.5)
+    assert torch.equal(out, ar_greedy(model, prompt, 60))
+    assert {d.shape[1] for _, d in stats["drafts"]} == {1, 2, D}
+    with torch.no_grad():
+        for toks, drafts in stats["drafts"]:
+            assert torch.equal(drafts, reference_drafts(model, toks)[:, : drafts.shape[1]])
+
+
+@pytest.mark.parametrize("penalty", [1.0, 1.3, 3.0])
+@pytest.mark.parametrize("which", ["random", "trained"])
+def test_shortlist_of_every_id_drafts_like_the_full_head(penalty, which, trained):
+    """The slot mapping and the slot-space seen mask: all V ids in a random order give the full head's drafts."""
+    model = tiny().eval() if which == "random" else trained
+    prompt = torch.randint(1, V, (1, 6), generator=torch.Generator().manual_seed(7))
+    _, ref = speculative_greedy(model, prompt, 50, repetition_penalty=penalty)
+    _, got = speculative_greedy(model, prompt, 50, repetition_penalty=penalty, draft_vocab=draft_ids("permuted", model))
+    assert ref["accepted"] == got["accepted"]
+    assert all(torch.equal(a[1], b[1]) for a, b in zip(ref["drafts"], got["drafts"]))
+
+
+@pytest.mark.parametrize("vocab", ["full", "permuted", "half"])
+@pytest.mark.parametrize("penalty", [1.0, 1.3, 3.0])
+def test_drafts_match_full_recompute_with_penalty_and_shortlist(vocab, penalty, trained):
+    """Each draft is the best listed token after the penalty on prompt + output + p + earlier drafts."""
+    model = tiny().eval()
+    ids = draft_ids(vocab, trained)
+    prompt = torch.randint(1, V, (1, 6), generator=torch.Generator().manual_seed(8))
+    _, stats = speculative_greedy(model, prompt, 50, repetition_penalty=penalty, draft_vocab=ids)
+    with torch.no_grad():
+        for toks, drafts in stats["drafts"]:
+            assert torch.equal(drafts, reference_drafts(model, toks, penalty, ids))
+
+
+def test_token_counts_and_frequency_shortlist(tmp_path):
+    from kaen.utils.shortlist import frequency_shortlist, token_counts
+    toks = torch.tensor([7, 3, 39999, 3, 7, 3, 39999, 0, 12], dtype=torch.int32)  # 39999 > int16 max
+    path = tmp_path / "t.bin"
+    path.write_bytes(b"".join(int(t).to_bytes(2, "little") for t in toks))  # uint16, as the data pipeline writes
+    counts = token_counts(str(path), 40000, chunk=4)  # chunks split the stream
+    assert counts.sum() == len(toks) and counts[3] == 3 and counts[39999] == 2 and counts[12] == 1
+    assert frequency_shortlist(counts, 5).tolist() == [3, 7, 39999, 0, 12]  # ties: lower id first
+
+
+@pytest.mark.parametrize("which", ["random", "trained"])
+def test_dynamic_depth_extremes(which, trained):
+    """A threshold no draft reaches = draft_k 1; one every draft passes = no dynamic depth (same stats)."""
+    model = tiny().eval() if which == "random" else trained
+    prompt = trained.pattern[torch.arange(6) % 7][None]
+    full, one = speculative_greedy(model, prompt, 50)[1], speculative_greedy(model, prompt, 50, draft_k=1)[1]
+    for kw in ({"min_draft_prob": 1.01}, {"min_draft_margin": float("inf")}):
+        st = speculative_greedy(model, prompt, 50, **kw)[1]
+        assert st["accepted"] == one["accepted"] and all(d.shape[1] == 1 for _, d in st["drafts"])
+    st = speculative_greedy(model, prompt, 50, min_draft_prob=0.0, min_draft_margin=-1.0)[1]
+    assert st["accepted"] == full["accepted"]
+
+
+@needs_cuda
+def test_shortlist_and_dynamic_depth_under_fp16_autocast(trained):
+    import copy
+    model = copy.deepcopy(trained).cuda()
+    prompt = trained.pattern[torch.arange(9) % 7][None].cuda()
+    with torch.autocast("cuda", dtype=torch.float16):
+        ref = ar_greedy(model, prompt, 60, repetition_penalty=1.3)
+        out, stats = speculative_greedy(model, prompt, 60, repetition_penalty=1.3, draft_vocab=draft_ids("half", trained),
+                                        min_draft_margin=1.0)
+    assert torch.equal(out, ref)
 
 
 @pytest.mark.parametrize("qk_norm", [False, True])

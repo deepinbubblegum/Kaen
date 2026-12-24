@@ -6,9 +6,14 @@ Prompts: 3 fixed (Thai / English / Python) + --real random contexts (32..256 tok
 grouped by a rough script / code heuristic. Reports per prompt set: lossless (prompts whose speculative output
 equals AR, of n: all in fp32; under --amp-dtype fp16 a near-tie may flip a token), tokens committed per main
 forward (accepted drafts + 1; AR = 1), tok/s (batch 1, KV cache, median of --repeats) and distinct-4 (unique /
-total 4-grams of the output: near 1 = not looping).
+total 4-grams of the output: near 1 = not looping), and drafts per verify forward (< k with dynamic depth).
+
+Speculative variants: --draft-vocab K drafts from the K most frequent tokens of --train-bin only (FR-Spec style;
+verification keeps the full vocabulary); --stop sets dynamic draft depth (stop drafting after a draft whose top-1
+prob or top-1 - top-2 logit margin is below the rule). Every combination of --draft-k x --draft-vocab x --stop runs.
 
     python scripts/bench_mtp_decode.py --ckpt checkpoints/mtp_mini_1500/ckpt.pt --draft-k 1 2 3 [--amp-dtype fp16]
+    python scripts/bench_mtp_decode.py --ckpt ... --draft-k 2 --draft-vocab 0 8192 --stop none margin:2 prob:0.4
 """
 from __future__ import annotations
 
@@ -25,6 +30,7 @@ from transformers import PreTrainedTokenizerFast
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from kaen.models.mtp import MTPLM, ar_greedy, speculative_greedy  # noqa: E402
 from kaen.utils.amp import AMP_DTYPES, autocast_dtype  # noqa: E402
+from kaen.utils.shortlist import frequency_shortlist, token_counts  # noqa: E402
 
 PROMPTS = {
     "thai": "กรุงเทพมหานครเป็นเมืองหลวงของประเทศไทย และ",
@@ -49,6 +55,12 @@ def kind_of(text: str) -> str:
     return "thai" if thai > 0.3 else "code" if code else "latin"
 
 
+def parse_stop(rule: str) -> dict:
+    """'none' | 'prob:P' | 'margin:M' | 'prob:P,margin:M' -> speculative_greedy keyword arguments."""
+    names = {"prob": "min_draft_prob", "margin": "min_draft_margin"}
+    return {} if rule == "none" else {names[k]: float(v) for k, v in (part.split(":") for part in rule.split(","))}
+
+
 def distinct4(ids: list[int]) -> float:
     grams = [tuple(ids[i : i + 4]) for i in range(len(ids) - 3)]
     return len(set(grams)) / max(len(grams), 1)
@@ -67,6 +79,11 @@ def main():
     ap.add_argument("--cpu", action="store_true")
     ap.add_argument("--amp-dtype", default="fp32", choices=AMP_DTYPES,
                     help="decode under autocast: fp16 (T4) / bf16 / auto; fp32 = no autocast (CPU: always fp32)")
+    ap.add_argument("--draft-vocab", type=int, nargs="+", default=[0],
+                    help="draft shortlist sizes K: the K most frequent tokens of --train-bin (0 = full vocabulary)")
+    ap.add_argument("--train-bin", default="data/train.bin", help="token counts for --draft-vocab (never val)")
+    ap.add_argument("--stop", nargs="+", default=["none"],
+                    help="dynamic draft depth: none | prob:P | margin:M | prob:P,margin:M (k >= 2 only)")
     args = ap.parse_args()
 
     device = torch.device("cpu" if args.cpu or not torch.cuda.is_available() else "cuda")
@@ -94,9 +111,18 @@ def main():
             ctx = stream[s : s + L].tolist()
             prompts.append(("real:" + kind_of(tok.decode(ctx[-48:])), ctx))
 
+    counts = token_counts(args.train_bin, model.lm_head.out_features) if any(args.draft_vocab) else None
+    lists = {K: frequency_shortlist(counts, K).to(device) for K in args.draft_vocab if K}
+    if lists:
+        print("[draft vocab] " + " | ".join(f"top {K}: {counts[ids.cpu()].sum() / counts.sum():.1%} of train tokens"
+                                            for K, ids in lists.items()))
     decoders = {"AR": lambda p: (ar_greedy(model, p, N, pen), None)}
     for k in ks:
-        decoders[f"k={k}"] = lambda p, k=k: speculative_greedy(model, p, N, draft_k=k, repetition_penalty=pen)
+        for K in args.draft_vocab:
+            for rule in args.stop if k > 1 else ["none"]:
+                name = f"k={k}" + (f" v{K}" if K else "") + ("" if rule == "none" else f" {rule}")
+                decoders[name] = lambda p, k=k, ids=lists.get(K), kw=parse_stop(rule): speculative_greedy(
+                    model, p, N, draft_k=k, repetition_penalty=pen, draft_vocab=ids, **kw)
     warm = torch.tensor([prompts[0][1]], device=device)
     with amp_ctx:
         for fn in decoders.values():
@@ -115,7 +141,8 @@ def main():
             if ref is None:
                 ref = out
             for key in ((set_name, dec), ("real:all", dec)) if set_name.startswith("real:") else ((set_name, dec),):
-                r = res.setdefault(key, {"n": 0, "time": 0.0, "acc": 0, "steps": 0, "same": 0, "d4": 0.0})
+                r = res.setdefault(key, {"n": 0, "time": 0.0, "acc": 0, "steps": 0, "drafted": 0, "same": 0,
+                                         "d4": 0.0})
                 r["n"] += 1
                 r["time"] += statistics.median(times)
                 r["d4"] += distinct4(out[0].tolist())
@@ -123,10 +150,13 @@ def main():
                 if st is not None:
                     r["acc"] += sum(st["accepted"])
                     r["steps"] += len(st["accepted"])
+                    r["drafted"] += sum(d.shape[1] for _, d in st["drafts"])
         if set_name in PROMPTS:
             print(f"  {set_name}: " + repr(tok.decode(ref[0].tolist(), skip_special_tokens=False)[:160]))
 
-    print(f"\n{'set':11} {'decoder':7} | {'n':>2} | distinct-4 | lossless | tokens/fwd | {'tok/s':>6} | speed-up")
+    w = max(map(len, decoders))
+    print(f"\n{'set':11} {'decoder':{w}} | {'n':>2} | distinct-4 | lossless | tokens/fwd | drafts/fwd | "
+          f"{'tok/s':>6} | speed-up")
     sets = list(dict.fromkeys(s for s, _ in res))
     for set_name in [s for s in sets if s != "real:all"] + ["real:all"] * ("real:all" in sets):
         ar_tps = res[(set_name, "AR")]["n"] * N / res[(set_name, "AR")]["time"]
@@ -134,9 +164,10 @@ def main():
             r = res[(set_name, dec)]
             tps = r["n"] * N / r["time"]
             tau = 1 + r["acc"] / r["steps"] if r["steps"] else 1.0
+            dpf = r["drafted"] / r["steps"] if r["steps"] else 0.0
             same = f"{r['same']}/{r['n']}"  # (no nested f-string: Python 3.11 on Kaggle)
-            print(f"{set_name:11} {dec:7} | {r['n']:2d} | {r['d4'] / r['n']:10.2f} | {same:>8} | "
-                  f"{tau:10.2f} | {tps:6.1f} | {tps / ar_tps:6.2f}x")
+            print(f"{set_name:11} {dec:{w}} | {r['n']:2d} | {r['d4'] / r['n']:10.2f} | {same:>8} | "
+                  f"{tau:10.2f} | {dpf:10.2f} | {tps:6.1f} | {tps / ar_tps:6.2f}x")
 
 
 if __name__ == "__main__":
