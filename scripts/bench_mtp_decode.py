@@ -12,8 +12,13 @@ Speculative variants: --draft-vocab K drafts from the K most frequent tokens of 
 verification keeps the full vocabulary); --stop sets dynamic draft depth (stop drafting after a draft whose top-1
 prob or top-1 - top-2 logit margin is below the rule). Every combination of --draft-k x --draft-vocab x --stop runs.
 
+--engine: eager (ar_greedy / speculative_greedy), static (StaticDecoder: static KV, fixed shapes, run eagerly) and
+graph (the same steps replayed as CUDA graphs). Each engine's speculative decoders are compared with that engine's
+own AR (lossless column, speed-up), so the speed-up is never one engine's spec against another engine's AR.
+
     python scripts/bench_mtp_decode.py --ckpt checkpoints/mtp_mini_1500/ckpt.pt --draft-k 1 2 3 [--amp-dtype fp16]
     python scripts/bench_mtp_decode.py --ckpt ... --draft-k 2 --draft-vocab 0 8192 --stop none margin:2 prob:0.4
+    python scripts/bench_mtp_decode.py --ckpt ... --engine eager graph --amp-dtype fp16 --draft-k 2 --draft-vocab 0 8192
 """
 from __future__ import annotations
 
@@ -29,6 +34,7 @@ from transformers import PreTrainedTokenizerFast
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from kaen.models.mtp import MTPLM, ar_greedy, speculative_greedy  # noqa: E402
+from kaen.models.mtp_graph import StaticDecoder  # noqa: E402
 from kaen.utils.amp import AMP_DTYPES, autocast_dtype  # noqa: E402
 from kaen.utils.shortlist import frequency_shortlist, token_counts  # noqa: E402
 
@@ -84,6 +90,8 @@ def main():
     ap.add_argument("--train-bin", default="data/train.bin", help="token counts for --draft-vocab (never val)")
     ap.add_argument("--stop", nargs="+", default=["none"],
                     help="dynamic draft depth: none | prob:P | margin:M | prob:P,margin:M (k >= 2 only)")
+    ap.add_argument("--engine", nargs="+", default=["eager"], choices=["eager", "static", "graph"],
+                    help="eager decoders, StaticDecoder run eagerly (static) or as CUDA graphs (graph, CUDA only)")
     args = ap.parse_args()
 
     device = torch.device("cpu" if args.cpu or not torch.cuda.is_available() else "cuda")
@@ -116,51 +124,65 @@ def main():
     if lists:
         print("[draft vocab] " + " | ".join(f"top {K}: {counts[ids.cpu()].sum() / counts.sum():.1%} of train tokens"
                                             for K, ids in lists.items()))
-    decoders = {"AR": lambda p: (ar_greedy(model, p, N, pen), None)}
-    for k in ks:
-        for K in args.draft_vocab:
-            for rule in args.stop if k > 1 else ["none"]:
-                name = f"k={k}" + (f" v{K}" if K else "") + ("" if rule == "none" else f" {rule}")
-                decoders[name] = lambda p, k=k, ids=lists.get(K), kw=parse_stop(rule): speculative_greedy(
-                    model, p, N, draft_k=k, repetition_penalty=pen, draft_vocab=ids, **kw)
+    engines = [e for e in args.engine if e != "graph" or device.type == "cuda"]
+    if engines != args.engine:
+        print("[engine] graph skipped: CUDA graphs need a CUDA device")
+    decoders = {}  # name -> (name of its engine's AR, fn); each engine's AR comes before its speculative decoders
+    for e in engines:
+        pre = "" if e == "eager" else e + " "
+        ar, static = pre + "AR", dict(dtype=amp, cuda_graph=e == "graph")
+        if e == "eager":
+            decoders[ar] = (ar, lambda p: (ar_greedy(model, p, N, pen), None))
+        else:
+            decoders[ar] = (ar, lambda p, sd=StaticDecoder(model, N, repetition_penalty=pen, **static): (sd(p), None))
+        for k in ks:
+            for K in args.draft_vocab:
+                for rule in args.stop if k > 1 else ["none"]:
+                    name = pre + f"k={k}" + (f" v{K}" if K else "") + ("" if rule == "none" else f" {rule}")
+                    kw = dict(draft_k=k, repetition_penalty=pen, draft_vocab=lists.get(K), **parse_stop(rule))
+                    if e == "eager":
+                        decoders[name] = (ar, lambda p, kw=kw: speculative_greedy(model, p, N, **kw))
+                    else:
+                        decoders[name] = (ar, lambda p, sd=StaticDecoder(model, N, speculative=True, **static, **kw):
+                                          sd(p))
     warm = torch.tensor([prompts[0][1]], device=device)
-    with amp_ctx:
-        for fn in decoders.values():
+    with amp_ctx:  # also builds the static decoders' buffers and captures their graphs
+        for _, fn in decoders.values():
             fn(warm)
 
     res: dict = {}  # (set, decoder) -> totals
     for set_name, ids in prompts:
         prompt = torch.tensor([ids], device=device)
-        ref = None
-        for dec, fn in decoders.items():
+        refs = {}
+        for dec, (ar, fn) in decoders.items():
             times = []
             for _ in range(args.repeats):
                 with amp_ctx:
                     (out, st), dt = timed(lambda: fn(prompt), device)
                 times.append(dt)
-            if ref is None:
-                ref = out
+            refs.setdefault(ar, out)  # this engine's AR output
             for key in ((set_name, dec), ("real:all", dec)) if set_name.startswith("real:") else ((set_name, dec),):
                 r = res.setdefault(key, {"n": 0, "time": 0.0, "acc": 0, "steps": 0, "drafted": 0, "same": 0,
                                          "d4": 0.0})
                 r["n"] += 1
                 r["time"] += statistics.median(times)
                 r["d4"] += distinct4(out[0].tolist())
-                r["same"] += torch.equal(out, ref)
+                r["same"] += torch.equal(out, refs[ar])
                 if st is not None:
                     r["acc"] += sum(st["accepted"])
                     r["steps"] += len(st["accepted"])
-                    r["drafted"] += sum(d.shape[1] for _, d in st["drafts"])
+                    r["drafted"] += sum(st["drafted"])
         if set_name in PROMPTS:
-            print(f"  {set_name}: " + repr(tok.decode(ref[0].tolist(), skip_special_tokens=False)[:160]))
+            print(f"  {set_name}: " + repr(tok.decode(refs[decoders[next(iter(decoders))][0]][0].tolist(),
+                                                      skip_special_tokens=False)[:160]))
 
     w = max(map(len, decoders))
     print(f"\n{'set':11} {'decoder':{w}} | {'n':>2} | distinct-4 | lossless | tokens/fwd | drafts/fwd | "
           f"{'tok/s':>6} | speed-up")
     sets = list(dict.fromkeys(s for s, _ in res))
     for set_name in [s for s in sets if s != "real:all"] + ["real:all"] * ("real:all" in sets):
-        ar_tps = res[(set_name, "AR")]["n"] * N / res[(set_name, "AR")]["time"]
-        for dec in decoders:
+        for dec, (ar, _) in decoders.items():
+            ar_tps = res[(set_name, ar)]["n"] * N / res[(set_name, ar)]["time"]
             r = res[(set_name, dec)]
             tps = r["n"] * N / r["time"]
             tau = 1 + r["acc"] / r["steps"] if r["steps"] else 1.0
@@ -168,6 +190,12 @@ def main():
             same = f"{r['same']}/{r['n']}"  # (no nested f-string: Python 3.11 on Kaggle)
             print(f"{set_name:11} {dec:{w}} | {r['n']:2d} | {r['d4'] / r['n']:10.2f} | {same:>8} | "
                   f"{tau:10.2f} | {dpf:10.2f} | {tps:6.1f} | {tps / ar_tps:6.2f}x")
+    if len(engines) > 1:
+        last = [s for s in sets if s != "real:all"][-1] if "real:all" not in sets else "real:all"
+        tps = {e: res[(last, decoders[("" if e == "eager" else e + " ") + "AR"][0])] for e in engines}
+        tps = {e: r["n"] * N / r["time"] for e, r in tps.items()}
+        base = tps[engines[0]]
+        print(f"\n{last} AR tok/s by engine: " + " | ".join(f"{e} {v:.1f} ({v / base:.2f}x)" for e, v in tps.items()))
 
 
 if __name__ == "__main__":

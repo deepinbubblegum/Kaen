@@ -301,10 +301,11 @@ class DraftHead:
     the K logits is exactly the full-vocabulary one and no [V] mask is sliced per step. Verification always uses
     the full lm_head, so a shortlist only changes which drafts are proposed, never the output."""
 
-    def __init__(self, model: MTPLM, ids: torch.Tensor | None, device: torch.device):
+    def __init__(self, model: MTPLM, ids: torch.Tensor | None, device: torch.device, dtype: torch.dtype | None = None):
+        """dtype: of the sliced weight (default: the autocast dtype if autocast is on, else lm_head's)."""
         w = model.lm_head.weight
         assert ids is None or len(ids) >= 2, "a draft shortlist needs at least 2 tokens"
-        dt = torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else w.dtype
+        dt = dtype or (torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else w.dtype)
         self.K = w.shape[0] if ids is None else len(ids)
         self.ids = None if ids is None else ids.to(device=device, dtype=torch.long)
         self.w = (w if ids is None else w[self.ids]).to(dt).contiguous()
@@ -319,25 +320,30 @@ class DraftHead:
 
     def pick(self, h: torch.Tensor, seen: torch.Tensor, penalty: float):
         """h [1, 1, d] (already normed) -> (token [1, 1], slot [1, 1], penalized draft logits [1, 1, K])."""
-        logits = F.linear(h, self.w)
+        logits = F.linear(h.to(self.w.dtype), self.w)
         if penalty != 1.0:
             logits = torch.where(seen[: self.K], torch.where(logits > 0, logits / penalty, logits * penalty), logits)
         slot = logits.argmax(-1)
         return (slot if self.ids is None else self.ids[slot]), slot, logits
 
     @staticmethod
-    def low_confidence(logits: torch.Tensor, min_prob: float | None, min_margin: float | None) -> bool:
-        """True if the top-1 prob < min_prob or the top-1 - top-2 logit margin < min_margin (None = unused).
+    def low_confidence_t(logits: torch.Tensor, min_prob: float | None, min_margin: float | None) -> torch.Tensor:
+        """Device bool: the top-1 prob < min_prob or the top-1 - top-2 logit margin < min_margin (None = unused).
         The prob is over the K draft tokens only, so with a shortlist it runs high (the mass outside the list is
-        missing); the margin does not depend on the normalization. Reads one scalar back to the host."""
+        missing); the margin does not depend on the normalization."""
         logits = logits.flatten().float()
         top = logits.topk(2).values
         low = torch.zeros((), dtype=torch.bool, device=logits.device)
         if min_prob is not None:
-            low |= torch.exp(top[0] - torch.logsumexp(logits, 0)) < min_prob
+            low = low | (torch.exp(top[0] - torch.logsumexp(logits, 0)) < min_prob)
         if min_margin is not None:
-            low |= top[0] - top[1] < min_margin
-        return bool(low)
+            low = low | (top[0] - top[1] < min_margin)
+        return low
+
+    @staticmethod
+    def low_confidence(logits: torch.Tensor, min_prob: float | None, min_margin: float | None) -> bool:
+        """low_confidence_t read back to the host (one sync)."""
+        return bool(DraftHead.low_confidence_t(logits, min_prob, min_margin))
 
 
 @torch.no_grad()
@@ -354,7 +360,8 @@ def speculative_greedy(model: MTPLM, prompt: torch.Tensor, max_new: int, draft_k
     reads one scalar back to the host. Later modules catch their caches up the next time they run.
 
     Returns ([1, max_new] tokens, equal to ar_greedy, and stats): stats["accepted"][s] = drafts kept by
-    main forward s (tokens committed by it = that + 1); stats["drafts"][s] = (known tokens, drafts made).
+    main forward s (tokens committed by it = that + 1); stats["drafts"][s] = (known tokens, drafts made);
+    stats["drafted"][s] = number of drafts it checked.
     """
     mods = model.mtp[: len(model.mtp) if draft_k is None else draft_k]
     D, P, V, pen = len(mods), prompt.shape[1], model.lm_head.out_features, repetition_penalty
@@ -367,7 +374,7 @@ def speculative_greedy(model: MTPLM, prompt: torch.Tensor, max_new: int, draft_k
     hid = [h0] + [h0[:, :0]] * D
     seen, seen_d = _seen(prompt, V), head.seen(prompt)  # tokens of prompt + committed output (full / draft slots)
     seq, p = prompt, _pick(model.lm_head(model.norm(h0[:, -1:])), seen, pen)  # p = t_{n+1}, main's choice
-    stats = {"accepted": [], "drafts": []}
+    stats = {"accepted": [], "drafts": [], "drafted": []}
     while seq.shape[1] - P + 1 < max_new:
         n = seq.shape[1] - 1
         toks, drafts, prev = torch.cat([seq, p], 1), [], hid[0]  # prev = h^{k-1} at positions 0..n
@@ -398,4 +405,5 @@ def speculative_greedy(model: MTPLM, prompt: torch.Tensor, max_new: int, draft_k
         p = g[:, a : a + 1]
         stats["accepted"].append(a)
         stats["drafts"].append((toks, v_in[:, 1:]))
+        stats["drafted"].append(j)
     return torch.cat([seq[:, P:], p], 1)[:, :max_new], stats
