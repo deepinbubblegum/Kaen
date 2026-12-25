@@ -237,7 +237,7 @@ assert r7["best"]["ar"]["variant"] == "base", r7["best"]
 FAIL.clear()
 print("\n================ DEV 2lane (defaults: AR baseline + MTP) ================")
 CMDS.clear()
-d1 = phase("DEV", 'DEV_GPU0_ARGS = ["model.mtp_depth=0"]\nDEV_GPU1_ARGS = []\nDEV_AR = None')
+d1 = phase("DEV", 'DEV_N = 1500\nDEV_REAL = 12\nDEV_PROFILE = True\nDEV_GPU0_ARGS = ["model.mtp_depth=0"]\nDEV_GPU1_ARGS = []\nDEV_AR = None')
 assert d1["mode"] == "2lane" and all(d1["status"].values()), d1["status"]
 assert sorted(d1["status"]) == ["gpu0", "gpu1", "gpu1_bench", "gpu1_profile"], d1["status"]
 assert d1["base"] == [0.119, d1["runs"]["gpu0"]["eval"]["val/loss"]], d1["base"]
@@ -246,29 +246,40 @@ assert sorted(d1["bench"]["gpu1"]) == ["real:all", "real:code", "real:latin", "r
 cmds = dict(CMDS)
 for n in ("gpu0", "gpu1"):
     c = cmds[n]
-    assert "train.max_steps=1500" in c and "train.eval_steps=[]" in c and "train.eval_vocab=8192" in c and "train.save_every=0" in c and "train.warmup_steps=100" in c
+    assert "train.max_steps=1500" in c and "train.eval_every=1500" in c and "train.eval_steps=[]" in c and "train.eval_vocab=8192" in c and "train.save_every=0" in c and "train.warmup_steps=100" in c
     assert "configs/mtp_v2b_kaggle_t4x2.yaml" in c and ("model.mtp_depth=0" in c) == (n == "gpu0")
 b = cmds["gpu1_bench"]
 assert b[b.index("--engine") + 1:b.index("--draft-k")] == ["graph"] and arg(b, "--draft-vocab") == ["8192"]
 assert arg(b, "--real") == ["12"] and arg(b, "--repeats") == ["1"] and "--stop" not in b
 assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
-print("\n================ DEV 2lane, the Settings defaults (round 5: seed 1338, AR + D=2 top-8192, profile) ================")
+print("\n================ DEV 2lane, the Settings defaults (4500 check: seed 1337, AR + D=2 top-8192, 40 contexts) ================")
 CMDS.clear()
 d2 = phase("DEV")
 assert d2["base"] == [0.119, d2["runs"]["gpu0"]["eval"]["val/loss"]] and sorted(d2["bench"]) == ["gpu1"], d2
 c = dict(CMDS)
-assert "model.mtp_depth=0" in c["gpu0"] and "gpu0_bench" not in c and "gpu0_profile" not in c
-assert {"model.mtp_depth=2", "model.mtp_ce_frac=1.0", "model.mtp_vocab=8192"} <= set(c["gpu1"]), c["gpu1"]
-assert all([x for x in c[n] if x.startswith("train.seed=")][-1] == "train.seed=1338" for n in ("gpu0", "gpu1"))
-assert arg(c["gpu1_bench"], "--draft-vocab") == ["8192"] and arg(c["gpu1_bench"], "--draft-k") == ["1", "2"]
+assert sorted(c) == ["gpu0", "gpu1", "gpu1_bench"], sorted(c)
+assert "model.mtp_depth=0" in c["gpu0"] and {"model.mtp_depth=2", "model.mtp_ce_frac=1.0", "model.mtp_vocab=8192"} <= set(c["gpu1"])
+for n in ("gpu0", "gpu1"):
+    assert [x for x in c[n] if x.startswith("train.seed=")] == ["train.seed=1337"], c[n]
+    assert "train.max_steps=4500" in c[n] and "train.eval_every=1500" in c[n] and "train.schedule=wsd" in c[n], c[n]
+    assert sorted(map(int, d2["runs"][n]["evals"])) == [1500, 3000, 4500]  # JSON keys and d2["runs"][n]["eval"]["step"] == 4500
+b = c["gpu1_bench"]
+assert arg(b, "--real") == ["40"] and arg(b, "--engine") == ["graph"] and arg(b, "--amp-dtype") == ["fp16"]
+assert arg(b, "--draft-vocab") == ["8192"] and arg(b, "--draft-k") == ["1", "2"]
 assert sorted(d2["bench"]["gpu1"]["real:all"]) == ["graph AR", "graph k=1 v8192", "graph k=2 v8192"]
+print("\n================ DEV 2lane, round 5 (seed 1338, 1500 steps, profile) ================")
+CMDS.clear()
+d5 = phase("DEV", 'DEV_N = 1500\nDEV_REAL = 12\nDEV_PROFILE = True\nDEV_GPU0_ARGS = ["model.mtp_depth=0", "train.seed=1338"]\n'
+                  'DEV_GPU1_ARGS = ["model.mtp_depth=2", "model.mtp_ce_frac=1.0", "model.mtp_vocab=8192", "train.seed=1338"]')
+c = dict(CMDS)
+assert all([x for x in c[n] if x.startswith("train.seed=")][-1] == "train.seed=1338" for n in ("gpu0", "gpu1"))
 pr = c["gpu1_profile"]
 assert "--profile-step" in pr and arg(pr, "--draft-k") == ["1", "2"] and arg(pr, "--draft-vocab") == ["8192"]
 assert arg(pr, "--ckpt") == arg(c["gpu1_bench"], "--ckpt") and arg(pr, "--real") == ["12"] and "--engine" not in pr
-assert sorted(d2["profile"]) == ["gpu1"] and d2["profile"]["gpu1"]["step"]["AR step"] == {"AR": 3500.0}
+assert sorted(d5["profile"]) == ["gpu1"] and d5["profile"]["gpu1"]["step"]["AR step"] == {"AR": 3500.0}
 print("\n================ DEV 2lane, two MTP runs against a pasted AR; one with its own shortlist K ================")
 CMDS.clear()
-d4 = phase("DEV", 'DEV_GPU0_ARGS = ["model.mtp_depth=1", "model.mtp_vocab=4096", "train.eval_vocab=4096"]\n'
+d4 = phase("DEV", 'DEV_N = 1500\nDEV_REAL = 12\nDEV_PROFILE = True\nDEV_GPU0_ARGS = ["model.mtp_depth=1", "model.mtp_vocab=4096", "train.eval_vocab=4096"]\n'
                   'DEV_AR = (0.228, 4.6849)\nDEV_PROFILE = False')
 c = dict(CMDS)
 assert d4["base"] == [0.228, 4.6849] and sorted(d4["bench"]) == ["gpu0", "gpu1"], d4
@@ -277,8 +288,9 @@ assert arg(c["gpu0_bench"], "--draft-vocab") == ["4096"] and arg(c["gpu1_bench"]
 assert sorted(d4["bench"]["gpu0"]["real:all"]) == ["graph AR", "graph k=1 v4096", "graph k=2 v4096"], d4["bench"]["gpu0"]
 print("\n================ DEV ddp ================")
 CMDS.clear()
-d3 = phase("DEV", 'DEV_MODE = "ddp"\nDEV_GPU0_ARGS = ["model.mtp_ce_frac=0.25"]\nDEV_AR = (0.225, 4.40)')
+d3 = phase("DEV", 'DEV_MODE = "ddp"\nDEV_GPU0_ARGS = ["model.mtp_ce_frac=0.25"]\nDEV_AR = (0.225, 4.40)\nDEV_PROFILE = True')
 c = dict(CMDS)["ddp"]
 assert "torch.distributed.run" in c and "train.batch_size=16" in c and "model.mtp_ce_frac=0.25" in c, c
 assert sorted(d3["status"]) == ["ddp", "ddp_bench", "ddp_profile"] and all(d3["status"].values()), d3["status"]
+assert d3["base"] is None, d3["base"]  # DEV_AR is a 1500-step baseline: not used at DEV_N = 4500
 print("\nDRY RUN OK")
