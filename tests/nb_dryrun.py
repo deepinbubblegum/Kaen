@@ -64,7 +64,7 @@ def fake_bench_json(cmd, log):
         return True
     if "--profile-step" in cmd:
         ks, buf = fake_ks(cmd), io.StringIO()
-        prof = fake_profile(ks)
+        prof = {**fake_profile(ks), "dtype": {"fp32": "float32"}.get(arg(cmd, "--amp-dtype")[0], "float16")}
         json.dump({"profile": prof}, open(arg(cmd, "--json")[0], "w"))
         with contextlib.redirect_stdout(buf):
             print_profile(prof, ks)
@@ -190,8 +190,15 @@ class FakeSubprocess:  # pip / version probe of P2s: never touch this machine's 
         return type("R", (), {"returncode": int(bad), "stdout": out, "stderr": "ERROR: no liger" if bad else ""})()
 
 
-def phase(name, extra=""):
+# DEV sections written for older Settings defaults run on round 14's (the last ones they all passed on), then their own
+DEV_BASE = ('DEV_N = DEV_FROM_STEP = 4500\nAR_ARGS = ["model.mtp_depth=0", "train.eval_every=500", "train.seed=1338"]\n'
+            'DEV_GPU0_ARGS = AR_ARGS + ["train.max_steps=5000"]\n'
+            'DEV_GPU1_ARGS = AR_ARGS + ["train.optimizer=muon", "train.muon_ns_dtype=fp16"]\nDEV_PROFILE = DEV_PROFILE_FP32 = []\n')
+
+
+def phase(name, extra="", base=True):
     ns = {}
+    extra = (DEV_BASE if name == "DEV" and base else "") + extra
     exec(re.sub(r'^PHASE = "\w+"', f'PHASE = "{name}"', settings, flags=re.M) + "\n" + extra, ns)
     assert ns["PHASE"] == name
     exec("import glob, hashlib, importlib.util, json, math, os, re, shutil, signal, statistics, subprocess, sys, "
@@ -572,11 +579,11 @@ assert "graph k=3 v8192" in d13["bench"]["gpu0"]["real:all"] and "graph k=3 v819
 assert "(new head)" in txt and "decoder A/B" not in txt and "k=3: step - AR step" in txt, txt
 assert "@gpu0 |   4.0363 | -       |  4500 |     900 |" in txt and "training 0 s" not in txt, txt  # the input's steps / time
 assert "gpu0 - AR" not in txt and " - AR by step" not in txt, txt  # no AR lane: no gap line
-print("\n================ DEV 2lane, the Settings defaults (round 14: AdamW 5000 | Muon fp16 NS 4500, seed 1338) ================")
+print("\n================ DEV 2lane, round 14 (AdamW 5000 | Muon fp16 NS 4500, seed 1338) ================")
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    d14 = phase("DEV")  # no input: nothing reads @lanes
+    d14 = phase("DEV")  # DEV_BASE = round 14; no input: nothing reads @lanes
 print(buf.getvalue())
 c, txt = dict(CMDS), buf.getvalue()
 assert LANES[-2:] == [{"0": ["gpu0"], "1": ["gpu1"]}, {}], LANES[-2:]  # both train side by side, no bench (AR lanes)
@@ -599,5 +606,33 @@ gaps = " | ".join(f"{s} {r1['evals'][str(s)]['val/loss'] - r0['evals'][str(s)]['
 assert f"gpu1 - AR by step: {gaps} (to 3500: past it one lane decays" in txt, txt  # 500..3500 only: both at the peak LR
 assert "| 4000 " not in txt.split("gpu1 - AR by step: ")[1].split("\n")[0], txt
 assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
+print("\n================ DEV 2lane, the Settings defaults (round 15: fp32 then fp16 profile on gpu0, @gpu1, bench only) ================")
+IN15 = f"{OUT}/input15/round13-output"  # round 13's output as a Private Dataset: both lanes D=3 heads at step 2600
+for lane in ("gpu0", "gpu1"):
+    os.makedirs(f"{IN15}/checkpoints/DEV/{lane}")
+    json.dump({"model": 1, "step": 2600, "config": {"model": {"mtp_depth": 3}}}, open(f"{IN15}/checkpoints/DEV/{lane}/ckpt.pt", "w"))
+    with open(f"{IN15}/checkpoints/DEV/{lane}/metrics.jsonl", "w") as m:
+        for s in (500, 1000, 1500, 2000, 2500, 2600):
+            m.write(json.dumps({"step": s, "train_time": s * 0.11, "val/loss": 3.917481, "val/acc": 0.3,
+                                **fake_heads(3.917481 + 0.5 * (1 - s / 2600), 3, True)}) + "\n")
+json.dump({"runs": {}}, open(f"{IN15}/results_DEV.json", "w"))
+CMDS.clear()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    d15 = phase("DEV", f'DEV_FROM = "{OUT}/input15"', base=False)  # Settings as they are, the input attached
+print(buf.getvalue())
+c, txt, ck1 = dict(CMDS), buf.getvalue(), [f"{IN15}/checkpoints/DEV/gpu1/ckpt.pt"]
+assert [n for n, _ in CMDS] == ["gpu0_fp32_profile", "gpu0_profile"], CMDS  # one GPU, one after the other, fp32 first
+assert LANES[-2:] == [{"0": ["gpu0_fp32_profile", "gpu0_profile"]}, {}], LANES[-2:]  # nothing on gpu1, nothing trains
+assert all(d15["status"].values()) and d15["runs"] == {} and d15["bench"] == {} and d15["probe"] == {}, d15["status"]
+for n, dt in (("gpu0_fp32_profile", "fp32"), ("gpu0_profile", "fp16")):
+    assert "--profile-step" in c[n] and arg(c[n], "--amp-dtype") == [dt] and arg(c[n], "--ckpt") == ck1, c[n]
+    assert arg(c[n], "--draft-k") == ["1", "2", "3"] and arg(c[n], "--real") == ["40"] and arg(c[n], "--draft-vocab") == ["8192"]
+    assert arg(c[n], "--json") == [f"{OUT}/logs/DEV/{n}.json"], c[n]
+assert sorted(d15["profile"]) == ["gpu0", "gpu0_fp32"] and sorted(d15["inputs"]) == ["@gpu1"]
+assert d15["profile"]["gpu0_fp32"]["dtype"] == "float32" and d15["profile"]["gpu0"]["dtype"] == "float16"
+assert "gpu0_fp32 [profile] float32" in txt and "gpu0 [profile] float16" in txt and "gpu1: bench only, " in txt, txt
+assert txt.index("gpu0_fp32 [profile]") < txt.index("gpu0 [profile]") and "k=3: step - AR step" in txt, txt
+assert "@gpu1 |   3.9175 | -       |  2600 |     286 |" in txt and "failed" not in txt, txt  # the input's own row
 
 print("\nDRY RUN OK")

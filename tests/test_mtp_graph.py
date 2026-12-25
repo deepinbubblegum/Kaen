@@ -252,33 +252,35 @@ def test_fp32_speculative_is_lossless_for_every_draft_k(dev, draft_k, trained):
     assert max(accepted) == draft_k and min(accepted) == 0
 
 
-@pytest.mark.parametrize("dev", ["cpu", pytest.param("cuda", marks=needs_cuda)])
-def test_profile_step_times_every_piece(dev, trained, capsys):
+@pytest.mark.parametrize("dev,dt", [("cpu", None), pytest.param("cuda", torch.float16, marks=needs_cuda),
+                                    pytest.param("cuda", None, marks=needs_cuda)])  # CUDA fp32: DEV_PROFILE_FP32
+def test_profile_step_times_every_piece(dev, dt, trained, capsys):
     """bench_mtp_decode --profile-step: every step piece of every draft_k and every trunk part at T = 1..4 (k=3's
-    verify) gets a time (on CUDA each piece captured and replayed as its own graph), the decoder's attention its error
-    to fp64 next to SDPA's (the attention before), and the end-to-end decode its prefill and loop."""
+    verify) gets a time (on CUDA each piece captured and replayed as its own graph, in fp16 or fp32), the decoder's
+    attention its error to fp64 next to SDPA's (the attention before), and the end-to-end decode its prefill and loop."""
     from bench_mtp_decode import PARTS, print_profile, profile_step
     model = copy.deepcopy(tiny(3, qk_norm=True)).to(dev).eval()
     prompts = [torch.randint(1, V, (1, n), generator=torch.Generator().manual_seed(n)).to(dev) for n in (9, 5)]
     p = profile_step(model, 20, [1, 2, 3], draft_ids("half", trained).to(dev), 1.3,
-                     torch.float16 if dev == "cuda" else None, prompts, 9 + 20 + 2 * 3 + 1, reps=2, inner=2)
+                     dt, prompts, 9 + 20 + 2 * 3 + 1, reps=2, inner=2)
+    assert p["dtype"] == ("float16" if dt else "float32") and p["timer"].startswith("CUDA graphs" if dev == "cuda" else "eager")
     assert set(p["step"]) == {"AR step", "begin", *(f"{w}({j})" for j in (1, 2, 3) for w in ("window", "draft")), "verify",
                               "step (one graph)", "sum of pieces", *(["AR step (cold)"] if dev == "cuda" else [])}
     assert set(p["step"]["window(3)"]) == {"k=3"} and set(p["step"]["verify"]) == {"k=1", "k=2", "k=3"}
     Ts = {"T=1", "T=2", "T=3", "T=4"}
     assert list(p["trunk"]) == PARTS and all(set(d) == Ts for d in p["trunk"].values())
-    copies = p["trunk"]["q cast + GQA fold / unfold"]  # timed when it copies: q's cast (CUDA fp16), q's slice (T > 1)
-    assert all(copies[f"T={T}"] > 0 for T in (2, 3, 4)) and (copies["T=1"] > 0) == (dev == "cuda"), copies
+    copies = p["trunk"]["q cast + GQA fold / unfold"]  # timed when it copies: q's cast (fp16), q's slice (T > 1)
+    assert all(copies[f"T={T}"] > 0 for T in (2, 3, 4)) and (copies["T=1"] > 0) == (dt is not None), copies
     assert all(p["trunk"]["attention (baddbmm + softmax + bmm)"][T] > 0 for T in Ts)
-    alt, low = p["alt"], ["baddbmm + softmax + bmm, float16 scores"] if dev == "cuda" else []
+    alt, low = p["alt"], ["baddbmm + softmax + bmm, float16 scores"] if dt else []
     assert list(alt) == ["SDPA, shared bias (before)", *low, "RoPE per block (before)"]
     assert all(set(d) == Ts for d in alt.values()) and all(v > 0 for d in alt.values() for v in d.values())
     err = p["attn_err"]  # fp32 scores (the decoder's): SDPA's precision; fp16 scores round the logits once more
     f32 = "baddbmm + softmax + bmm, float32 scores"
     assert list(err) == ["SDPA, shared bias (before)", f32, *low] and all(set(d) == Ts for d in err.values())
     sdpa, f32 = err["SDPA, shared bias (before)"], err[f32]
-    assert all(f32[T] <= 2 * sdpa[T] + (1e-6 if dev == "cpu" else 2e-5) for T in Ts), err
-    assert all(v < (1e-5 if dev == "cpu" else 5e-3) for d in err.values() for v in d.values()), err
+    assert all(f32[T] <= 2 * sdpa[T] + (1e-6 if dt is None else 2e-5) for T in Ts), err
+    assert all(v < (1e-5 if dt is None else 5e-3) for d in err.values() for v in d.values()), err
     assert set(p["e2e"]) == {"AR", "k=1", "k=2", "k=3"} and p["e2e"]["AR"]["steps"] == 19 and p["prompts"] == 2
     assert all(r["prefill_ms"] > 0 and r["loop_ms"] > 0 and 0 < r["steps"] <= 19 for r in p["e2e"].values())
     assert all(r["steps"] + r["accepted"] >= 19 for r in p["e2e"].values())  # each step commits accepted + 1 tokens
