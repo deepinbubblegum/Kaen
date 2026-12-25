@@ -30,10 +30,10 @@ def fake_profile(ks):
             step.setdefault(n, {})[f"k={k}"] = v
         step.setdefault("step (one graph)", {})[f"k={k}"] = 0.98 * sum(pieces.values())
         step.setdefault("sum of pieces", {})[f"k={k}"] = sum(pieces.values())
-    Ts, mm = range(1, max([2, *ks]) + 2), "baddbmm + softmax + bmm, float32 scores"  # as profile_step
+    Ts, sdpa = range(1, max([2, *ks]) + 2), "SDPA, shared bias (before)"  # as profile_step
     trunk = {n: {f"T={T}": 100.0 * (i + 1) + 20 * T for T in Ts} for i, n in enumerate(PARTS)}
-    alt = {n: {f"T={T}": 700.0 for T in Ts} for n in ("SDPA forced math", mm, "RoPE per block (before)")}
-    err = {n: {f"T={T}": 1e-4 for T in Ts} for n in ("SDPA (as the decoder runs it)", mm)}
+    alt = {n: {f"T={T}": 700.0 for T in Ts} for n in (sdpa, "baddbmm + softmax + bmm, float16 scores", "RoPE per block (before)")}
+    err = {n: {f"T={T}": 1e-4 for T in Ts} for n in (sdpa, "baddbmm + softmax + bmm, float32 scores")}
     e2e = {"AR": {"prefill_ms": 12.0, "loop_ms": 440.0, "steps": 127.0, "accepted": 0.0},
            **{f"k={k}": {"prefill_ms": 14.0, "loop_ms": 340.0, "steps": 80.0 - 15 * k, "accepted": 50.0 + 10 * k} for k in ks}}
     return {"timer": "CUDA graphs", "dtype": "float16", "reps": 30, "inner": 10, "S": 389, "reset_us": {"AR": 10.0},

@@ -169,9 +169,9 @@ def test_16bit_static_trunk_drifts_no_more_than_autocast(qk_norm):
 @pytest.mark.parametrize("T", [1, 3])
 def test_block_layouts_are_views(dev, T):
     """What makes _block copy-free: q / k norm and RoPE run on the contiguous qkv output; the folded q is its cast,
-    then a view; SDPA's output is the out projection's input as it is (the memory-efficient kernel on CUDA, the
-    flash kernel on CPU, lay it out [T*G, H_kv, Dh]). And the (g, j) head order changes nothing: the decoder's
-    block equals the eager TransformerBlock's attention over the same positions."""
+    then a view; _attend's output is the out projection's input as it is (bmm writes it [T*G, H_kv, Dh] in memory).
+    And the (g, j) head order changes nothing: the decoder's block equals the eager TransformerBlock's attention over
+    the same positions."""
     torch.manual_seed(0)
     model = tiny(1, qk_norm=True).to(dev).eval()
     dt = torch.float16 if dev == "cuda" else None
@@ -187,13 +187,15 @@ def test_block_layouts_are_views(dev, T):
     q = r[:, :, :H].to(dec.cd).contiguous()  # fp32: .to(memory_format=contiguous) keeps a strided slice as it is
     qa = dec._fold_q(q)
     assert qa.data_ptr() == q.data_ptr() and qa.shape == (1, Hkv, T * dec.G, Dh)
-    y = torch.nn.functional.scaled_dot_product_attention(qa, *dec.kv[0], attn_mask=bias)
+    with torch.no_grad():  # as the decoder runs (bmm's out= has no autograd)
+        y = dec._attend(qa, dec.kv[0], bias)
     assert dec._unfold_y(y, T).data_ptr() == y.data_ptr()
     kv = [t.clone() for t in dec.kv[0]]
     with torch.no_grad(), torch.autocast(dev, dtype=dt, enabled=dt is not None):
         ref = blk(x, is_causal=True)
         _, ref_kv = a(blk.norm1(x), is_causal=True)  # key heads keep their order: the cache holds eager's keys / values
-    out = dec._block(blk, x, pos, kv, (cos, sin, bias))
+    with torch.no_grad():
+        out = dec._block(blk, x, pos, kv, (cos, sin, bias))
     tol = dict(atol=2e-2, rtol=2e-2) if dt else dict(atol=1e-5, rtol=1e-4)
     torch.testing.assert_close(out, ref.float(), **tol)
     for got, want in zip(kv, ref_kv):
@@ -201,10 +203,60 @@ def test_block_layouts_are_views(dev, T):
 
 
 @pytest.mark.parametrize("dev", ["cpu", pytest.param("cuda", marks=needs_cuda)])
+def test_attend_is_as_close_to_fp64_as_sdpa(dev):
+    """_attend (baddbmm + softmax + bmm on the GQA fold, fp32 bias = fp32 scores) for T = 1..4 query tokens whose
+    last one sits at the start, the middle or the end of the cache: within 2x of SDPA's error to fp64 on the same
+    bias (fp32 decoding and fp16), slots past each query never read (garbage there changes nothing, bit for bit), and
+    the output a view for _unfold_y."""
+    torch.manual_seed(0)
+    model = tiny(1, qk_norm=True).to(dev).eval()
+    a = model.layers[0].attn
+    for dt in [None] + ([torch.float16] if dev == "cuda" else []):
+        dec = StaticDecoder(model, 4, dtype=dt, cuda_graph=False, max_len=40)
+        k, v = (torch.randn(1, a.n_kv_heads, dec.S, a.head_dim, device=dev).to(dec.cd) for _ in range(2))
+        for T in (1, 2, 3, 4):
+            for last in (T - 1, 20, dec.S - 1):  # the last query token's position
+                pos = torch.arange(last + 1 - T, last + 1, device=dev)
+                bias = dec._ctx(pos)[2]
+                qa = dec._fold_q(torch.randn(1, T, a.n_heads, a.head_dim, device=dev))
+                y = dec._attend(qa, (k, v), bias)
+                assert bias.dtype == torch.float32 and y.shape == qa.shape and y.dtype == dec.cd
+                assert dec._unfold_y(y, T).data_ptr() == y.data_ptr()
+                ref = torch.softmax(qa.double() @ k.double().mT * a.head_dim ** -0.5 + bias.double(), -1) @ v.double()
+                sdpa = torch.nn.functional.scaled_dot_product_attention(qa, k, v, attn_mask=bias.to(dec.cd))
+                err, err_sdpa = ((o.double() - ref).abs().max().item() for o in (y, sdpa))
+                assert err <= 2 * err_sdpa + (1e-6 if dt is None else 1e-4), (dt, T, last, err, err_sdpa)
+                junk = [t.clone() for t in (k, v)]
+                for t in junk:
+                    t[:, :, last + 1 :] = 1e4  # finite: 0 x inf would be NaN in any attention
+                assert torch.equal(dec._attend(qa, junk, bias), y)
+
+
+@pytest.mark.parametrize("dev", ["cpu", pytest.param("cuda", marks=needs_cuda)])
+@pytest.mark.parametrize("draft_k", [1, 2, 3])
+def test_fp32_speculative_is_lossless_for_every_draft_k(dev, draft_k, trained):
+    """fp32 StaticDecoder (CUDA graphs on CUDA) at draft_k 1..3: verify forwards of 2..4 tokens, module windows of
+    draft_k + k positions, prompts of 1 to 30 tokens through one decoder: the same tokens as ar_greedy, with drafts
+    accepted (the pattern prompt) and rejected (the random ones)."""
+    model = copy.deepcopy(trained).to(dev)
+    prompts = [trained.pattern[torch.arange(12) % 7][None]] + [
+        torch.randint(1, V, (1, n), generator=torch.Generator().manual_seed(n)) for n in (1, 5, 30)]
+    dec = StaticDecoder(model, N, speculative=True, draft_k=draft_k, repetition_penalty=1.3,
+                        max_len=30 + N + 2 * draft_k + 1)
+    accepted = []
+    for p in prompts:
+        p = p.to(dev)
+        out, st = dec(p)
+        assert torch.equal(out, ar_greedy(model, p, N, repetition_penalty=1.3)), (draft_k, p.shape)
+        accepted += st["accepted"]
+    assert max(accepted) == draft_k and min(accepted) == 0
+
+
+@pytest.mark.parametrize("dev", ["cpu", pytest.param("cuda", marks=needs_cuda)])
 def test_profile_step_times_every_piece(dev, trained, capsys):
     """bench_mtp_decode --profile-step: every step piece of every draft_k and every trunk part at T = 1..4 (k=3's
-    verify) gets a time (on CUDA each piece captured and replayed as its own graph), the matmul attention its error
-    to fp64 next to SDPA's, and the end-to-end decode its prefill and loop."""
+    verify) gets a time (on CUDA each piece captured and replayed as its own graph), the decoder's attention its error
+    to fp64 next to SDPA's (the attention before), and the end-to-end decode its prefill and loop."""
     from bench_mtp_decode import PARTS, print_profile, profile_step
     model = copy.deepcopy(tiny(3, qk_norm=True)).to(dev).eval()
     prompts = [torch.randint(1, V, (1, n), generator=torch.Generator().manual_seed(n)).to(dev) for n in (9, 5)]
@@ -217,15 +269,14 @@ def test_profile_step_times_every_piece(dev, trained, capsys):
     assert list(p["trunk"]) == PARTS and all(set(d) == Ts for d in p["trunk"].values())
     copies = p["trunk"]["q cast + GQA fold / unfold"]  # timed when it copies: q's cast (CUDA fp16), q's slice (T > 1)
     assert all(copies[f"T={T}"] > 0 for T in (2, 3, 4)) and (copies["T=1"] > 0) == (dev == "cuda"), copies
-    alt, bmm = p["alt"], [f"baddbmm + softmax + bmm, {d} scores" for d in ("float32", "float16")[: 1 + (dev == "cuda")]]
-    assert list(alt) == ["SDPA, bool mask repeated per block (before)", "SDPA forced mem-efficient", "SDPA forced math",
-                         *bmm, "RoPE per block (before)"] and all(set(d) == Ts for d in alt.values())
-    assert alt["SDPA forced math"]["T=2"] > 0 and alt["RoPE per block (before)"]["T=1"] > 0
-    assert all(alt[n][T] > 0 for n in bmm for T in Ts)
-    assert (alt["SDPA forced mem-efficient"]["T=1"] is None) == (dev == "cpu")  # no mem-efficient kernel on CPU
-    err = p["attn_err"]  # fp32 scores: SDPA's precision; fp16 scores round the logits once more
-    assert list(err) == ["SDPA (as the decoder runs it)", *bmm] and all(set(d) == Ts for d in err.values())
-    sdpa, f32 = err["SDPA (as the decoder runs it)"], err[bmm[0]]
+    assert all(p["trunk"]["attention (baddbmm + softmax + bmm)"][T] > 0 for T in Ts)
+    alt, low = p["alt"], ["baddbmm + softmax + bmm, float16 scores"] if dev == "cuda" else []
+    assert list(alt) == ["SDPA, shared bias (before)", *low, "RoPE per block (before)"]
+    assert all(set(d) == Ts for d in alt.values()) and all(v > 0 for d in alt.values() for v in d.values())
+    err = p["attn_err"]  # fp32 scores (the decoder's): SDPA's precision; fp16 scores round the logits once more
+    f32 = "baddbmm + softmax + bmm, float32 scores"
+    assert list(err) == ["SDPA, shared bias (before)", f32, *low] and all(set(d) == Ts for d in err.values())
+    sdpa, f32 = err["SDPA, shared bias (before)"], err[f32]
     assert all(f32[T] <= 2 * sdpa[T] + (1e-6 if dev == "cpu" else 2e-5) for T in Ts), err
     assert all(v < (1e-5 if dev == "cpu" else 5e-3) for d in err.values() for v in d.values()), err
     assert set(p["e2e"]) == {"AR", "k=1", "k=2", "k=3"} and p["e2e"]["AR"]["steps"] == 19 and p["prompts"] == 2
@@ -236,7 +287,7 @@ def test_profile_step_times_every_piece(dev, trained, capsys):
     print_profile(p, [1, 2, 3])
     out = capsys.readouterr().out
     assert all(f"k={k}: step - AR step" in out for k in (1, 2, 3)) and "q cast + GQA fold" in out
-    assert "verify - AR step = trunk T=4 - T=1" in out and "attention vs fp64" in out and bmm[-1] in out
+    assert "verify - AR step = trunk T=4 - T=1" in out and "attention vs fp64" in out and list(err)[-1] in out
     assert "end to end, 2 prompts" in out and "k=2: loop step =" in out
     assert ("AR step (cold)" in out) == (dev == "cuda")  # CUDA: timed first, then ~1 s of warm-up
 

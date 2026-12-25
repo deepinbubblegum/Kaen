@@ -20,7 +20,7 @@ own AR (lossless column, speed-up), so the speed-up is never one engine's spec a
 
 --profile-step (instead of the table): microseconds per piece of one StaticDecoder step (AR step; begin, window(j),
 draft(j), verify of each --draft-k) and of the trunk at T = 1..3 tokens split into its parts (matmuls, attention,
-q cast + GQA layout copies, RMSNorm, RoPE, the rest; plus the code before and forced SDPA backends), each piece in
+q cast + GQA layout copies, RMSNorm, RoPE, the rest; plus the code before: SDPA, RoPE per block), each piece in
 its own CUDA graph; where each k's extra time over the AR step goes; then end to end over the prompts, the eager
 prefill and the step loop timed apart (loop time per step vs the step alone). About two minutes on a T4.
 
@@ -51,7 +51,6 @@ from kaen.models.mtp import MTPLM, _pick, ar_greedy, speculative_greedy  # noqa:
 from kaen.models.mtp_graph import StaticDecoder  # noqa: E402
 from kaen.utils.amp import AMP_DTYPES, autocast_dtype  # noqa: E402
 from kaen.utils.shortlist import frequency_shortlist, token_counts  # noqa: E402
-from torch.nn.attention import SDPBackend, sdpa_kernel  # noqa: E402
 
 PROMPTS = {
     "thai": "กรุงเทพมหานครเป็นเมืองหลวงของประเทศไทย และ",
@@ -61,19 +60,9 @@ PROMPTS = {
 
 
 # --profile-step trunk parts that add up to the trunk ("other" = the rest), then the head
-PARTS = ["trunk (all blocks)", "per-forward RoPE cos / sin + bias", "matmuls", "attention (SDPA, shared bias)",
+PARTS = ["trunk (all blocks)", "per-forward RoPE cos / sin + bias", "matmuls", "attention (baddbmm + softmax + bmm)",
          "q cast + GQA fold / unfold", "RMSNorm (F.rms_norm)", "RoPE", "other (casts, residual, SwiGLU, KV writes)",
          "lm_head + penalty + argmax"]
-
-
-def bmm_attention(qa: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
-    """--profile-step's matmul attention on StaticDecoder's GQA fold: qa [1, H_kv, T*G, Dh] (rows t*G+g), the
-    static k / v [1, H_kv, S, Dh] as they are (no expand, no copy: q k^T reads k transposed), bias [T*G, S] shared
-    by the kv heads. Scores and softmax in bias's dtype (fp32 = SDPA's kernels' precision), then the probabilities
-    cast to v's dtype for p v. CUDA: copy bias, q k^T, softmax, (cast,) p v = 4-5 kernels vs SDPA's one."""
-    kw = {"out_dtype": bias.dtype} if bias.dtype != qa.dtype else {}  # CPU has no baddbmm out_dtype
-    s = torch.baddbmm(bias, qa.flatten(0, 1), k.flatten(0, 1).transpose(1, 2), alpha=qa.shape[-1] ** -0.5, **kw)
-    return torch.bmm(torch.softmax(s, -1).to(v.dtype), v.flatten(0, 1)).view(qa.shape)
 
 
 def timed(fn, device):
@@ -101,7 +90,8 @@ def distinct4(ids: list[int]) -> float:
 def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | None, pen: float,
                  amp: torch.dtype | None, prompts: list[torch.Tensor], S: int, reps: int = 30, inner: int = 10) -> dict:
     """--profile-step: microseconds per call of each piece of a StaticDecoder step and of the trunk's parts at
-    T = 1..max(ks) + 1 tokens (at least 3), plus alternatives to them (the matmul attention also against fp64). Each piece is timed alone: on CUDA `inner` calls captured in one CUDA graph and replayed `reps`
+    T = 1..max(ks) + 1 tokens (at least 3), plus alternatives to them (the attentions also against fp64). Each piece
+    is timed alone: on CUDA `inner` calls captured in one CUDA graph and replayed `reps`
     times between CUDA events (the GPU never waits for the host); on CPU eagerly (a smoke check only). The
     decoder's n / o / s are reset after every call, so every call sees the same state; the reset is subtracted.
     On CUDA the AR step, timed first, is timed once more after ~1 s of AR steps: "AR step (cold)" is the first
@@ -180,7 +170,7 @@ def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | 
             qkn_t = ar._qk_norm(a0, qkv) if qkn else qkv
             q = ar._rope(qkn_t, cos, sin)[:, :, :H]
             qa = ar._fold_q(q)
-            y = F.scaled_dot_product_attention(qa, *ar.kv[0], attn_mask=bias)
+            y = ar._attend(qa, ar.kv[0], bias)
             layout = lambda q=q, y=y, T=T: (ar._fold_q(q), ar._unfold_y(y, T))  # noqa: E731
             copies = sum(o.data_ptr() not in (q.data_ptr(), y.data_ptr()) for o in layout())  # 0 = both views
             seen = torch.zeros(T, V, dtype=torch.bool, device=dev)
@@ -189,8 +179,7 @@ def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | 
                 "per-forward RoPE cos / sin + bias": lambda: ar._ctx(pos),
                 "matmuls": lambda: [F.linear(i, w) for b in L for w, i in (
                     (ar.lin_w[b.attn.qkv], xc), (ar.lin_w[b.attn.out], xc), (ar.gate_up[b], xc), (ar.lin_w[b.mlp.w_down], hc))],
-                "attention (SDPA, shared bias)": lambda: [
-                    F.scaled_dot_product_attention(qa, *kv, attn_mask=bias) for kv in ar.kv],
+                "attention (baddbmm + softmax + bmm)": lambda: [ar._attend(qa, kv, bias) for kv in ar.kv],
                 "q cast + GQA fold / unfold": (lambda: [layout() for _ in L]) if copies else None,
                 "RMSNorm (F.rms_norm)": lambda: [(b.norm1(x), b.norm2(x),
                                                   *((ar._qk_norm(b.attn, qkv),) if qkn else ())) for b in L],
@@ -202,25 +191,17 @@ def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | 
             trunk.setdefault(PARTS[-2], {})[col] = trunk["trunk (all blocks)"][col] - sum(trunk[n][col] for n in list(parts)[1:])
             trunk.setdefault(PARTS[-1], {})[col] = us(lambda: _pick(ar._main_logits(h)[0], seen, pen))
 
-            # not in the sum: the code before (a bool mask repeated, RoPE per block) and forced backends
-            mask = torch.arange(ar.S, device=dev)[None] <= pos[:, None]
+            # not in the sum: the code before (SDPA on the shared bias in the compute dtype, rows 16-aligned as the
+            # memory-efficient kernel wants them; RoPE per block) and, in 16 bits, the matmul attention with 16-bit
+            # scores (one kernel less, the logits rounded once more)
             qh, kh = qkv[:, :, :H].transpose(1, 2), qkv[:, :, H : H + Hkv].transpose(1, 2)
             qhn, khn = (a0.q_norm(qh), a0.k_norm(kh)) if qkn else (qh, kh)  # what the old RoPE got
-
-            def backend(b, qa=qa, bias=bias):
-                def fn():
-                    with sdpa_kernel(b):
-                        return [F.scaled_dot_product_attention(qa, *kv, attn_mask=bias) for kv in ar.kv]
-                return fn
-            # the matmul attention with fp32 scores (SDPA's precision) and, in fp16, with fp16 ones (one kernel less);
-            # its bias in the scores' dtype once per forward, as the decoder's shared bias
-            scores = {f"baddbmm + softmax + bmm, {str(d)[6:]} scores": bias.to(d) for d in dict.fromkeys((torch.float32, cd))}
+            sdpa_bias = torch.zeros(T * G, -(-ar.S // 16) * 16, dtype=cd, device=dev)[:, : ar.S].copy_(bias)
+            low = {f"baddbmm + softmax + bmm, {str(cd)[6:]} scores": bias.to(cd)} if cd != torch.float32 else {}
             alts = {
-                "SDPA, bool mask repeated per block (before)": lambda: [
-                    F.scaled_dot_product_attention(qa, *kv, attn_mask=mask.repeat_interleave(G, 0)) for kv in ar.kv],
-                "SDPA forced mem-efficient": backend(SDPBackend.EFFICIENT_ATTENTION),
-                "SDPA forced math": backend(SDPBackend.MATH),
-                **{n: (lambda b=b, qa=qa: [bmm_attention(qa, *kv, b) for kv in ar.kv]) for n, b in scores.items()},
+                "SDPA, shared bias (before)": lambda qa=qa, b=sdpa_bias: [
+                    F.scaled_dot_product_attention(qa, *kv, attn_mask=b) for kv in ar.kv],
+                **{n: (lambda b=b, qa=qa: [ar._attend(qa, kv, b) for kv in ar.kv]) for n, b in low.items()},
                 "RoPE per block (before)": lambda: [(b.attn.rope.rotate(qhn, pos), b.attn.rope.rotate(khn, pos)) for b in L],
             }
             for name, fn in alts.items():
@@ -230,12 +211,13 @@ def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | 
                     alt.setdefault(name, {})[col] = None
             k0, v0 = (t.double() for t in ar.kv[0])  # block 0's keys / values (the prompt's, then zeros)
             ref = torch.softmax(qa.double() @ k0.transpose(-1, -2) * Dh ** -0.5 + bias.double(), -1) @ v0
-            outs = {"SDPA (as the decoder runs it)": lambda: F.scaled_dot_product_attention(qa, *ar.kv[0], attn_mask=bias),
-                    **{n: (lambda b=b, qa=qa: bmm_attention(qa, *ar.kv[0], b)) for n, b in scores.items()}}
+            outs = {"SDPA, shared bias (before)": lambda: F.scaled_dot_product_attention(qa, *ar.kv[0], attn_mask=sdpa_bias),
+                    "baddbmm + softmax + bmm, float32 scores": lambda: ar._attend(qa, ar.kv[0], bias),  # the decoder's
+                    **{n: (lambda b=b, qa=qa: ar._attend(qa, ar.kv[0], b)) for n, b in low.items()}}
             for name, fn in outs.items():
                 try:
                     err.setdefault(name, {})[col] = (fn().double() - ref).abs().max().item()
-                except RuntimeError:  # as above: no baddbmm out_dtype here
+                except RuntimeError:  # as above
                     err.setdefault(name, {})[col] = None
 
         # end to end as the bench decodes (graph replays on CUDA): the eager _prefill, then the step loop
@@ -273,7 +255,7 @@ def print_profile(p: dict, ks: list[int]) -> None:
     print("alternatives (not in the sum above):")
     for name, d in p["alt"].items():
         print(f"  {name:42} | " + " | ".join(f(d[c]) for c in Ts))
-    print("attention vs fp64 on block 0's keys / values, max |y - y_fp64|:")
+    print("attention vs fp64 on block 0's keys / values, max |y - y_fp64| (the decoder: float32 scores):")
     for name, d in p["attn_err"].items():
         print(f"  {name:42} | " + " | ".join(f"{d[c]:8.1e}" if d[c] is not None else f"{'-':>8}" for c in Ts))
     ar = st["AR step"]["AR"]

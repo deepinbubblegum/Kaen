@@ -11,10 +11,12 @@ Static shapes:
   by all its blocks. q_norm and k_norm run as one F.rms_norm call, RoPE as one call, over every head of the qkv
   output (v's results unused): contiguous at any T, so neither copies (a q / k slice is strided once T > 1).
 - GQA without repeat_interleave: the G query heads that share a KV head are folded into the query length
-  ([1, H_kv, T*G, Dh] against [1, H_kv, S, Dh], rows t*G + g), which any SDPA backend runs (T4 has no Flash for
-  enable_gqa). The decoder's copies of qkv / out store the query heads in (g, j) order (head j*G + g at g*H_kv + j),
-  so the folded q is a view of the qkv output's layout and the memory-efficient kernel's output ([T*G, H_kv, Dh] in
-  memory) is the out projection's input as it is: no layout copy on either side, at any T.
+  ([1, H_kv, T*G, Dh] against [1, H_kv, S, Dh], rows t*G + g). Attention is baddbmm + softmax + bmm on that fold
+  (_attend: fp32 scores, as SDPA's kernels keep them; ~40% faster than memory-efficient SDPA on a T4 at 1-4 query
+  tokens, round 11). The decoder's copies of qkv / out store the query heads in (g, j) order (head j*G + g at
+  g*H_kv + j), so the folded q is a view of the qkv output's layout, and _attend writes its output [T*G, H_kv, Dh] in
+  memory, the out projection's input as it is: no layout copy on either side, at any T. The trunk blocks and the
+  MTP modules' windows share _block, so both attend this way.
 - SwiGLU's gate and up projections run as one matmul (their weights stacked once).
 - Speculative step: MTP module k recomputes a fixed window of the last D + k positions every step (D = draft
   depth). That covers every position whose inputs changed since its last step (at most D + 1 new tokens, plus
@@ -64,8 +66,7 @@ class StaticDecoder:
         self.V, self.S = model.lm_head.out_features, min(max_len or model.max_seq_len, model.max_seq_len)
         a0 = model.layers[0].attn
         self.G = a0.n_heads // a0.n_kv_heads
-        self.Sp = -(-self.S // 16) * 16  # bias row stride: mem-efficient SDPA pads (copies) a bias that isn't 16-aligned
-        self.arSp = torch.arange(self.Sp, device=dev)
+        self.arS = torch.arange(self.S, device=dev)
         blocks = [*model.layers, *(m.block for m in model.mtp)]
         rope, half = a0.rope, a0.head_dim // 2
         assert all(torch.equal(b.attn.rope.cos, rope.cos) for b in blocks), "one RoPE table for every block"
@@ -131,11 +132,10 @@ class StaticDecoder:
 
     def _ctx(self, pos: torch.Tensor):
         """What every block of one forward at positions pos [T] shares: RoPE cos / sin [T, 1, Dh] and the attention
-        bias [T*G, S] (rows t*G + g: the GQA fold of _block)."""
-        bias = torch.zeros(pos.shape[0], self.G, self.Sp, dtype=self.cd, device=self.dev)
-        bias.masked_fill_(self.arSp > pos[:, None, None], float("-inf"))
-        return (self.cos.index_select(0, pos)[:, None], self.sin.index_select(0, pos)[:, None],
-                bias.view(-1, self.Sp)[:, : self.S])
+        bias [T*G, S] in fp32, _attend's score dtype (rows t*G + g: the GQA fold of _block)."""
+        bias = torch.zeros(pos.shape[0], self.G, self.S, dtype=torch.float32, device=self.dev)
+        bias.masked_fill_(self.arS > pos[:, None, None], float("-inf"))
+        return self.cos.index_select(0, pos)[:, None], self.sin.index_select(0, pos)[:, None], bias.view(-1, self.S)
 
     def _fold_q(self, q: torch.Tensor) -> torch.Tensor:
         """q [B, T, H, Dh] (heads in (g, j) order) -> [B, H_kv, T*G, Dh], rows t*G + g of KV head j. One copy: the
@@ -145,9 +145,23 @@ class StaticDecoder:
         return q.permute(0, 3, 1, 2, 4).reshape(B, H // self.G, T * self.G, Dh)
 
     @staticmethod
+    def _attend(qa: torch.Tensor, kv, bias: torch.Tensor) -> torch.Tensor:
+        """Attention of the folded queries qa [1, H_kv, M = T*G, Dh] over the static cache kv (k, v [1, H_kv, S, Dh],
+        read as they are: k^T is a strided view) with bias [M, S] shared by the KV heads: baddbmm + softmax + bmm,
+        scores and softmax in bias's dtype (fp32 from _ctx: SDPA's kernels' precision), the probabilities in v's dtype
+        for p v. Returns [1, H_kv, M, Dh] laid out [M, H_kv, Dh] in memory (bmm writes through the transposed view),
+        so _unfold_y is a view."""
+        (k, v), (_, Hkv, M, Dh) = kv, qa.shape
+        kw = {"out_dtype": bias.dtype} if bias.dtype != qa.dtype else {}  # CPU has no baddbmm out_dtype: fp32 needs none
+        s = torch.baddbmm(bias, qa[0], k[0].mT, alpha=Dh ** -0.5, **kw)
+        y = qa.new_empty(M, Hkv, Dh).transpose(0, 1)
+        torch.bmm(torch.softmax(s, -1).to(v.dtype), v[0], out=y)
+        return y[None]
+
+    @staticmethod
     def _unfold_y(y: torch.Tensor, T: int) -> torch.Tensor:
-        """SDPA's output [B, H_kv, T*G, Dh] -> [B, T, C] in the (g, j) head order: a view of the memory-efficient
-        kernel's output (laid out [B, T*G, H_kv, Dh]); a copy from backends that lay it out as its shape."""
+        """_attend's output [B, H_kv, T*G, Dh] -> [B, T, C] in the (g, j) head order: a view (it is laid out
+        [B, T*G, H_kv, Dh]); a copy from anything that lays it out as its shape."""
         return y.transpose(1, 2).reshape(y.shape[0], T, -1)
 
     def _block(self, blk, x: torch.Tensor, pos: torch.Tensor, kv, ctx) -> torch.Tensor:
@@ -159,7 +173,7 @@ class StaticDecoder:
         r = self._rope(self._qk_norm(a, qkv) if a.q_norm is not None else qkv, cos, sin)  # v's heads: unused
         kv[0].index_copy_(2, pos, r[:, :, H : H + Hkv].transpose(1, 2).to(self.cd))
         kv[1].index_copy_(2, pos, qkv[:, :, H + Hkv :].transpose(1, 2))
-        y = F.scaled_dot_product_attention(self._fold_q(r[:, :, :H]), kv[0], kv[1], attn_mask=bias)
+        y = self._attend(self._fold_q(r[:, :, :H]), kv, bias)
         x = x + self._lin(a.out, self._unfold_y(y, T))
         gu = F.linear(blk.norm2(x).to(self.cd), self.gate_up[blk])  # [.., gate | up]
         hid = gu.shape[-1] // 2
