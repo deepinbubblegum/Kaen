@@ -25,6 +25,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from kaen.models.mtp import MTPLM  # noqa: E402
 from kaen.utils.amp import autocast_dtype  # noqa: E402
+from kaen.utils.muon import Muon  # noqa: E402
 from kaen.utils.shortlist import frequency_shortlist, token_counts  # noqa: E402
 
 
@@ -85,20 +86,49 @@ class BlockData:
         return x.pin_memory().to(self.device, non_blocking=True) if self.device.type == "cuda" else x
 
 
-def make_optimizer(model: torch.nn.Module, tc: dict) -> torch.optim.AdamW:
-    """AdamW with weight decay on matrices only. Params under `mtp.` (MTP heads) get their own groups, marked
-    "mtp" with their weight decay kept in "wd0", so AR-then-MTP can hold them still (set_mtp_phase)."""
+def make_optimizer(model: torch.nn.Module, tc: dict) -> list[torch.optim.Optimizer]:
+    """[AdamW] with weight decay on matrices only; train.optimizer muon: [AdamW, Muon], the 2D weights of the blocks
+    (layers.*, mtp.*) on Muon at train.muon_lr (default train.lr), tok_emb (= the tied lm_head) and the norms still
+    on AdamW. Params under `mtp.` (MTP heads) get their own groups, marked "mtp" with their weight decay kept in
+    "wd0", so AR-then-MTP can hold them still (set_mtp_phase)."""
+    assert tc.get("optimizer", "adamw") in ("adamw", "muon")
+    muon = tc.get("optimizer", "adamw") == "muon"
     split: dict = {}
     for name, p in model.named_parameters():  # dedups tied weights
         if p.requires_grad:
-            split.setdefault((name.startswith("mtp."), p.dim() >= 2), []).append(p)
-    groups = [{"params": split[key], "weight_decay": wd, "wd0": wd, "mtp": key[0]}
-              for key, wd in (((False, True), tc["weight_decay"]), ((False, False), 0.0),
-                              ((True, True), tc["weight_decay"]), ((True, False), 0.0)) if key in split]
+            mat = p.dim() >= 2
+            on_muon = muon and mat and name.startswith(("layers.", "mtp."))
+            split.setdefault((on_muon, name.startswith("mtp."), mat), []).append(p)
+    groups = lambda m: [{"params": split[(m, *key)], "weight_decay": wd, "wd0": wd, "mtp": key[0]}  # noqa: E731
+                        for key, wd in (((False, True), tc["weight_decay"]), ((False, False), 0.0),
+                                        ((True, True), tc["weight_decay"]), ((True, False), 0.0)) if (m, *key) in split]
     # fused (one CUDA kernel for all params) needs every param on CUDA as a float; else the plain loop
-    params = [p for g in groups for p in g["params"]]
+    params = [p for g in groups(False) for p in g["params"]]
     fused = bool(tc.get("fused_adamw", True)) and all(p.is_cuda and p.is_floating_point() for p in params)
-    return torch.optim.AdamW(groups, lr=tc["lr"], betas=tuple(tc["betas"]), fused=fused)
+    opts = [torch.optim.AdamW(groups(False), lr=tc["lr"], betas=tuple(tc["betas"]), fused=fused)]
+    if groups(True):
+        opts.append(Muon(groups(True), lr=float(tc.get("muon_lr") or tc["lr"])))
+    return opts
+
+
+def optimizer_step(model: nn.Module, opts: list, scheds: list, scaler, grad_clip: float) -> tuple[torch.Tensor, bool]:
+    """Unscale every optimizer's grads (fp16), clip their joint norm, step every optimizer, then the scale and the
+    schedules (one lr_lambda for all). An inf / NaN grad anywhere skips every optimizer: GradScaler alone skips only
+    the one holding it, and Muon would still take a momentum step. Returns (the grad norm before clipping, whether
+    fp16 overflow skipped the step)."""
+    for o in opts:
+        scaler.unscale_(o)  # clip the true gradients (no-op without fp16)
+    gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+    scale = scaler.get_scale()
+    if len(opts) > 1 and scaler.is_enabled() and not torch.isfinite(gnorm):
+        for o in opts:
+            o.zero_grad(set_to_none=True)  # no grads: Muon leaves its params alone, AdamW skips on found_inf anyway
+    for o in opts:
+        scaler.step(o)
+    scaler.update()
+    for s in scheds:
+        s.step()
+    return gnorm, scaler.get_scale() < scale  # overflow: the scale halved
 
 
 def lr_lambda(tc: dict):
@@ -130,11 +160,20 @@ def strip_prefix(state: dict) -> dict:
     return out
 
 
-def save_checkpoint(path: str, model, opt, sched, step: int, cfg: dict, **extra):
+def save_checkpoint(path: str, model, opts: list, scheds: list, step: int, cfg: dict, **extra):
+    """AdamW's state as "optimizer" / "scheduler" (the AdamW-only layout), Muon's (if any) under "muon"."""
     tmp = path + ".tmp"
-    torch.save({"model": strip_prefix(model.state_dict()), "optimizer": opt.state_dict(),
-                "scheduler": sched.state_dict(), "step": step, "config": cfg, **extra}, tmp)
+    muon = {"muon": {"optimizer": opts[1].state_dict(), "scheduler": scheds[1].state_dict()}} if len(opts) > 1 else {}
+    torch.save({"model": strip_prefix(model.state_dict()), "optimizer": opts[0].state_dict(),
+                "scheduler": scheds[0].state_dict(), **muon, "step": step, "config": cfg, **extra}, tmp)
     os.replace(tmp, path)  # atomic: a crash mid-save never corrupts the previous checkpoint
+
+
+def load_optimizers(ck: dict, opts: list, scheds: list) -> None:
+    """save_checkpoint's optimizer and schedule states back into opts / scheds."""
+    for o, s, st in zip(opts, scheds, (ck, ck.get("muon"))):
+        o.load_state_dict(st["optimizer"])
+        s.load_state_dict(st["scheduler"])
 
 
 def set_mtp_phase(model: nn.Module, opt: torch.optim.Optimizer, active: bool) -> None:
@@ -258,23 +297,29 @@ def main():
         model.set_shortlist(top.to(device))
         print(f"[mtp] shortlist top {K}: {counts[top].sum() / counts.sum():.1%} of train tokens | "
               + ("MTP head CE on it" if mc.get("mtp_vocab") else "eval only (val/mtp*_sl_*)"))
-    opt = make_optimizer(model, tc)
-    print(f"[optim] AdamW fused={opt.defaults['fused']} | "
-          + " | ".join(f"{'mtp' if g['mtp'] else 'trunk'} wd {g['wd0']}: {len(g['params'])} tensors" for g in opt.param_groups))
+    opts = make_optimizer(model, tc)  # [AdamW] or [AdamW, Muon]
+    opt = opts[0]
+    groups = lambda o: " | ".join(f"{'mtp' if g['mtp'] else 'trunk'} wd {g['wd0']}: {len(g['params'])} tensors "  # noqa: E731
+                                  f"{sum(p.numel() for p in g['params']) / 1e6:.2f}M" for g in o.param_groups)
+    print(f"[optim] AdamW fused={opt.defaults['fused']} | {groups(opt)}")
+    if len(opts) > 1:
+        print(f"[optim] Muon lr {opts[1].defaults['lr']:.2e} x 0.2 sqrt(max(rows, cols)), Newton-Schulz in "
+              f"{str(opts[1].ns_dtype)[6:]} | {groups(opts[1])}")
     if tc.get("fused_adamw", True) and not opt.defaults["fused"]:
         print("[optim] WARNING: fused AdamW unsupported here (needs every param as a CUDA float tensor); using fused=False")
     # AR-then-MTP: steps 1..mtp_start train the main head only (set_mtp_phase); one recompile at the switch.
     mtp_start = int(tc.get("mtp_start_frac", 0.0) * tc["max_steps"]) if depth else 0
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda(tc))
+    scheds = [torch.optim.lr_scheduler.LambdaLR(o, lr_lambda(tc)) for o in opts]  # one schedule for every optimizer
     os.makedirs(tc["out_dir"], exist_ok=True)
     step0, train_time = 0, 0.0  # train_time: training wall-clock so far, eval / saving excluded
     if args.resume and os.path.exists(ckpt_path):  # every rank reads it: each one steps its own optimizer copy
         ck = torch.load(ckpt_path, map_location=device, weights_only=False)
         if "optimizer" not in ck or ck["config"]["model"] != mc:  # else: 0 steps or old weights under new settings
             raise SystemExit(f"[resume] {ckpt_path} is weights-only or has another model config: use a new train.out_dir")
+        if ("muon" in ck) != (len(opts) > 1):
+            raise SystemExit(f"[resume] {ckpt_path} was trained with another train.optimizer: use a new train.out_dir")
         model.load_state_dict(strip_prefix(ck["model"]))
-        opt.load_state_dict(ck["optimizer"])
-        sched.load_state_dict(ck["scheduler"])
+        load_optimizers(ck, opts, scheds)
         if "scaler" in ck:
             scaler.load_state_dict(ck["scaler"])
         step0, train_time = ck["step"], ck.get("train_time", 0.0)
@@ -315,14 +360,16 @@ def main():
             torch.save({"model": strip_prefix(model.state_dict()), "step": step, "config": cfg,
                         "train_time": train_time}, path)
         else:
-            save_checkpoint(path, model, opt, sched, step, cfg, scaler=scaler.state_dict(), train_time=train_time)
+            save_checkpoint(path, model, opts, scheds, step, cfg, scaler=scaler.state_dict(), train_time=train_time)
 
     for step in range(first, N + 1):
         if depth:
-            set_mtp_phase(model, opt, step > mtp_start)
+            for o in opts:
+                set_mtp_phase(model, o, step > mtp_start)
             if mtp_start and step == mtp_start + 1:
                 print(f"[mtp] step {step}: MTP heads on")
-        opt.zero_grad(set_to_none=True)
+        for o in opts:
+            o.zero_grad(set_to_none=True)
         loss = acc = 0.0
         for i in range(accum):
             if tc.get("compile"):
@@ -332,13 +379,8 @@ def main():
                     l, a = fwd(train_data.batch(tc["batch_size"]))
                 scaler.scale(l / accum).backward()
             loss, acc = loss + l.detach() / accum, acc + a.detach() / accum
-        scaler.unscale_(opt)  # clip the true gradients (no-op without fp16)
-        gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), tc["grad_clip"])
-        scale = scaler.get_scale()
-        scaler.step(opt)
-        scaler.update()
-        skipped += scaler.get_scale() < scale  # fp16 overflow: step skipped, scale halved
-        sched.step()
+        gnorm, skip = optimizer_step(model, opts, scheds, scaler, tc["grad_clip"])
+        skipped += skip
         if step in (first, W, N):
             sync()
             marks[step] = time.time()
@@ -355,7 +397,7 @@ def main():
                 if device.type == "cuda" else ""  # allocated / reserved by PyTorch since start (this rank)
             amp_s = f" | scale {scaler.get_scale():.0f}" if scaler.is_enabled() else ""
             print(f"step {step:6d} | loss {rec['train/loss']:.4f} | acc {rec['train/acc']:.3f}{heads} "
-                  f"| gnorm {rec['grad_norm']:.2f} | lr {sched.get_last_lr()[0]:.2e}{amp_s} | {dt:.1f}s{mem}")
+                  f"| gnorm {rec['grad_norm']:.2f} | lr {scheds[0].get_last_lr()[0]:.2e}{amp_s} | {dt:.1f}s{mem}")
             metrics_file.write(json.dumps(rec) + "\n")
         do_eval = step % tc["eval_every"] == 0 or step == N or step in eval_steps | save_steps
         do_save = rank == 0 and save_every and step % save_every == 0 and step < N  # the last save is below

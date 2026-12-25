@@ -1,0 +1,67 @@
+"""Muon (https://kellerjordan.github.io/posts/muon/) for the 2D weights of the blocks; the trainer keeps the
+embedding (= the tied lm_head) and the norms on AdamW (make_optimizer).
+
+torch.optim.Muon's update with adjust_lr_fn="match_rms_adamw" (Moonshot: lr x 0.2 sqrt(max(rows, cols)), so AdamW's
+lr and weight decay carry over), with two changes:
+- Newton-Schulz in bf16 only where the GPU runs it natively; else fp32. torch.optim.Muon always casts to bf16, which
+  a T4 (sm_75) only emulates.
+- Newton-Schulz batched over the matrices of one shape: one chain of baddbmm per shape, not per matrix. torch's
+  Muon has no foreach path, and at 22M params the 80 small matrices make the step launch-bound.
+"""
+from __future__ import annotations
+
+import math
+
+import torch
+from torch.optim._muon import DEFAULT_A, DEFAULT_B, DEFAULT_C, EPS  # torch's (Keller Jordan's) quintic
+
+
+def newton_schulz(g: torch.Tensor, steps: int = 5) -> torch.Tensor:
+    """torch.optim.Muon's orthogonalization of each matrix of g [n, rows, cols], in g's dtype: about U V^T of its
+    SVD (singular values land near 1, not exactly on it)."""
+    tall = g.size(-2) > g.size(-1)
+    x = g.mT if tall else g
+    x = x / x.norm(dim=(-2, -1), keepdim=True).clamp(min=EPS)  # spectral norm <= 1
+    for _ in range(steps):
+        a = x @ x.mT
+        x = torch.baddbmm(x, torch.baddbmm(a, a, a, beta=DEFAULT_B, alpha=DEFAULT_C), x, beta=DEFAULT_A)
+    return x.mT if tall else x
+
+
+def ns_dtype_for(device: torch.device) -> torch.dtype:
+    """bf16 where the GPU runs it natively (Ampere and newer), else fp32 (CPU, T4)."""
+    native = device.type == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False)
+    return torch.bfloat16 if native else torch.float32
+
+
+class Muon(torch.optim.Optimizer):
+    """Nesterov momentum, Newton-Schulz, decoupled weight decay lr x weight_decay (as AdamW's), and the update
+    scaled by lr x 0.2 sqrt(max(rows, cols)). Params with no grad are left alone (no momentum, no decay)."""
+
+    def __init__(self, params, lr: float = 1e-3, weight_decay: float = 0.1, momentum: float = 0.95,
+                 nesterov: bool = True, ns_steps: int = 5, ns_dtype: torch.dtype | None = None):
+        super().__init__(params, {"lr": lr, "weight_decay": weight_decay, "momentum": momentum,
+                                  "nesterov": nesterov, "ns_steps": ns_steps})
+        ps = [p for g in self.param_groups for p in g["params"]]
+        assert all(p.ndim == 2 for p in ps), "Muon takes 2D weights only (embeddings and norms belong on AdamW)"
+        self.ns_dtype = ns_dtype or ns_dtype_for(ps[0].device)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        assert closure is None
+        for group in self.param_groups:
+            ps = [p for p in group["params"] if p.grad is not None]
+            if not ps:
+                continue
+            lr, m, grads = group["lr"], group["momentum"], [p.grad for p in ps]
+            bufs = [self.state[p].setdefault("momentum_buffer", torch.zeros_like(p)) for p in ps]
+            torch._foreach_lerp_(bufs, grads, 1 - m)
+            ups = torch._foreach_lerp(grads, bufs, m) if group["nesterov"] else bufs
+            torch._foreach_mul_(ps, 1 - lr * group["weight_decay"])
+            by_shape: dict = {}
+            for p, u in zip(ps, ups):
+                by_shape.setdefault(p.shape, []).append((p, u))
+            for shape, pu in by_shape.items():
+                pp, uu = zip(*pu)
+                o = newton_schulz(torch.stack(uu).to(self.ns_dtype), group["ns_steps"]).to(pp[0].dtype)
+                torch._foreach_add_(list(pp), list(o.unbind()), alpha=-lr * 0.2 * math.sqrt(max(shape)))

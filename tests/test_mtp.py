@@ -458,7 +458,7 @@ def test_ar_then_mtp_freezes_mtp_params_until_switch(fused):
     dev = "cuda" if fused else "cpu"
     model = tiny(depth=1).to(dev)
     tc = {"weight_decay": 0.1, "lr": 1e-2, "betas": [0.9, 0.95], "fused_adamw": fused}
-    opt = make_optimizer(model, tc)
+    opt, = make_optimizer(model, tc)
     assert opt.defaults["fused"] == fused
     assert {id(p) for g in opt.param_groups if g["mtp"] for p in g["params"]} == {id(p) for p in model.mtp.parameters()}
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: 0.5 + 0.1 * s)
@@ -505,7 +505,7 @@ def test_frozen_trunk_trains_only_the_mtp_heads(dev, monkeypatch):
     model.set_shortlist(torch.arange(1, 17, device=dev))
     model.freeze_trunk()
     before = {n: p.detach().clone() for n, p in model.named_parameters()}
-    opt = make_optimizer(model, {"weight_decay": 0.1, "lr": 1e-2, "betas": [0.9, 0.95], "fused_adamw": dev == "cuda"})
+    opt, = make_optimizer(model, {"weight_decay": 0.1, "lr": 1e-2, "betas": [0.9, 0.95], "fused_adamw": dev == "cuda"})
     assert {id(p) for g in opt.param_groups for p in g["params"]} == {id(p) for p in model.mtp.parameters()}
     grad_on, dw, trunk = [], [], model.trunk
     monkeypatch.setattr(model, "trunk", lambda *a: (grad_on.append(torch.is_grad_enabled()), trunk(*a))[1])
@@ -550,7 +550,7 @@ def test_init_from_loads_the_trunk_and_the_heads_it_has(src_depth, tmp_path):
     assert trunk and all(not p.requires_grad for n, p in model.named_parameters() if n in trunk)
     assert all(p.requires_grad for n, p in model.named_parameters() if n.startswith("mtp."))
     before = {n: p.detach().clone() for n, p in model.named_parameters()}
-    opt = make_optimizer(model, {"weight_decay": 0.1, "lr": 1e-2, "betas": [0.9, 0.95], "fused_adamw": False})
+    opt, = make_optimizer(model, {"weight_decay": 0.1, "lr": 1e-2, "betas": [0.9, 0.95], "fused_adamw": False})
     ids = torch.randint(1, V, (4, 33), generator=torch.Generator().manual_seed(8))
     for _ in range(2):
         opt.zero_grad(set_to_none=True)
