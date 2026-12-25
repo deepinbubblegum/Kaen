@@ -450,7 +450,7 @@ json.dump({"bench": {"gpu1": {"real:all": {d: {"n": 40, "tok_s": t, "speedup": t
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    d10 = phase("DEV", f'DEV_FROM = "{OUT}/input10"\nDEV_N = 2600\nHEADS = ["model.mtp_depth=3", "model.mtp_ce_frac=1.0", '
+    d10 = phase("DEV", f'DEV_FROM = "{OUT}/input10"\nDEV_N = DEV_FROM_STEP = 2600\nHEADS = ["model.mtp_depth=3", "model.mtp_ce_frac=1.0", '
                        '"model.mtp_vocab=8192", "train.init_from=@gpu1", "train.freeze_trunk=true", "train.warmup_steps=50", '
                        '"train.eval_every=500", "train.lr=3e-3"]\nDEV_GPU0_ARGS = HEADS\nDEV_GPU1_ARGS = ["@gpu1"]\n'
                        'DEV_FP16 = DEV_FP32 = DEV_PROFILE = ["gpu1"]\nDEV_PROBE = []')
@@ -493,7 +493,7 @@ json.dump({"bench": {"gpu0": {"real:all": {d: {"n": 40, "tok_s": t, "speedup": t
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    d11 = phase("DEV", f'DEV_FROM = "{OUT}/input11"\nDEV_N = 2600\nDEV_GPU0_ARGS = DEV_GPU1_ARGS = ["@gpu0"]\n'
+    d11 = phase("DEV", f'DEV_FROM = "{OUT}/input11"\nDEV_N = DEV_FROM_STEP = 2600\nDEV_GPU0_ARGS = DEV_GPU1_ARGS = ["@gpu0"]\n'
                        'DEV_FP32 = ["gpu0"]\nDEV_PROFILE = ["gpu1"]')
 print(buf.getvalue())
 c, txt, ck0 = dict(CMDS), buf.getvalue(), [f"{IN11}/checkpoints/DEV/gpu0/ckpt.pt"]
@@ -510,11 +510,12 @@ assert "gpu0: bench only, " in txt and "gpu1: bench only, " in txt and "gpu0_fp3
 assert "decoder A/B" not in txt and "@gpu0 |   4.0467" in txt, txt  # no fp16 bench: no A/B; the input's row
 assert "gpu1 [profile]" in txt and "verify - AR step = trunk T=4 - T=1" in txt and "attention vs fp64" in txt, txt
 assert "baddbmm + softmax + bmm, float32 scores" in txt, txt
-print("\n================ DEV 2lane, the Settings defaults (round 12: AR on AdamW | AR on Muon, 4500 steps) ================")
+print("\n================ DEV 2lane, round 12 (AR on AdamW | AR on Muon, 4500 steps) ================")
 CMDS.clear()
 buf = io.StringIO()
-with contextlib.redirect_stdout(buf):
-    d12 = phase("DEV")  # no DEV_FROM input: nothing reads @lanes
+with contextlib.redirect_stdout(buf):  # no DEV_FROM input: nothing reads @lanes
+    d12 = phase("DEV", 'DEV_N = 4500\nAR_ARGS = ["model.mtp_depth=0", "train.eval_every=500"]\nDEV_GPU0_ARGS = AR_ARGS\n'
+                       'DEV_GPU1_ARGS = AR_ARGS + ["train.optimizer=muon"]\nDEV_FP32 = DEV_PROFILE = []')
 print(buf.getvalue())
 c, txt = dict(CMDS), buf.getvalue()
 assert LANES[-2:] == [{"0": ["gpu0"], "1": ["gpu1"]}, {}], LANES[-2:]  # both train side by side, no bench (AR lanes)
@@ -530,5 +531,41 @@ gap = d12["runs"]["gpu1"]["eval"]["val/loss"] - d12["base"][1]
 assert f"| {gap:+.4f} |" in txt and "| 1.03  |" in txt, txt  # the Muon lane's gap and s/step ratio vs the AdamW lane
 assert "gpu1 - AR by step: 500 -0.0300 | 1000 " in txt, txt
 assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
+print("\n================ DEV 2lane, the Settings defaults (round 13: D=3 heads on @gpu0 AdamW | @gpu1 Muon trunks) ================")
+IN13 = f"{OUT}/input13/round12-output"  # round 12's output as a Private Dataset: both lanes AR at step 4500
+for lane, loss in (("gpu0", 4.0363), ("gpu1", 3.9175)):
+    os.makedirs(f"{IN13}/checkpoints/DEV/{lane}")
+    json.dump({"model": 1, "step": 4500, "config": {"model": {"mtp_depth": 0}}}, open(f"{IN13}/checkpoints/DEV/{lane}/ckpt.pt", "w"))
+    with open(f"{IN13}/checkpoints/DEV/{lane}/metrics.jsonl", "w") as m:
+        for s in range(500, 4501, 500):
+            m.write(json.dumps({"step": s, "train_time": s * 0.2, "val/loss": loss + 0.3 * (1 - s / 4500), "val/acc": 0.3}) + "\n")
+json.dump({"runs": {}}, open(f"{IN13}/results_DEV.json", "w"))
+CMDS.clear()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    d13 = phase("DEV", f'DEV_FROM = "{OUT}/input13"')  # Settings as they are, the input attached
+print(buf.getvalue())
+c, txt = dict(CMDS), buf.getvalue()
+assert LANES[-2:] == [{"0": ["gpu0", "gpu0_bench", "gpu0_fp32_bench"], "1": ["gpu1", "gpu1_bench", "gpu1_profile"]}, {}], LANES[-2:]
+assert all(d13["status"].values()), d13["status"]
+for n in ("gpu0", "gpu1"):  # paired: the same heads, seed, schedule and evals; only the trunk differs
+    assert last(c[n], "train.init_from") == f"train.init_from={IN13}/checkpoints/DEV/{n}/ckpt.pt", c[n]
+    assert "train.freeze_trunk=true" in c[n] and last(c[n], "model.mtp_depth") == "model.mtp_depth=3"
+    assert last(c[n], "model.mtp_vocab") == "model.mtp_vocab=8192" and last(c[n], "model.mtp_ce_frac") == "model.mtp_ce_frac=1.0"
+    assert last(c[n], "train.lr") == "train.lr=3e-3" and last(c[n], "train.max_steps") == "train.max_steps=2600"
+    assert last(c[n], "train.warmup_steps") == "train.warmup_steps=50" and last(c[n], "train.eval_every") == "train.eval_every=500"
+    assert [x for x in c[n] if x.startswith("train.seed=")] == ["train.seed=1337"] and not any(
+        x.startswith("train.optimizer=") for x in c[n]), c[n]  # the heads on AdamW in both lanes
+    assert sorted(map(int, d13["runs"][n]["evals"])) == [500, 1000, 1500, 2000, 2500, 2600]
+    assert arg(c[f"{n}_bench"], "--draft-k") == ["1", "2", "3"] and arg(c[f"{n}_bench"], "--amp-dtype") == ["fp16"]
+    assert f"{n} from @{n} (frozen trunk" in txt and f"of @{n}'s 900 s for 4500" in txt, txt
+assert arg(c["gpu0_fp32_bench"], "--amp-dtype") == ["fp32"] and arg(c["gpu0_fp32_bench"], "--draft-k") == ["1", "2", "3"]
+assert arg(c["gpu1_profile"], "--draft-k") == ["1", "2", "3"] and "--profile-step" in c["gpu1_profile"]
+assert sorted(d13["inputs"]) == ["@gpu0", "@gpu1"] and d13["base"] is None
+assert d13["inputs"]["@gpu1"]["eval"]["val/loss"] == 3.9175 and d13["inputs"]["@gpu0"]["eval"]["val/loss"] == 4.0363
+assert sorted(d13["bench"]) == ["gpu0", "gpu0_fp32", "gpu1"] and sorted(d13["profile"]) == ["gpu1"] and d13["probe"] == {}
+assert all(r["same"] == r["n"] for r in d13["bench"]["gpu0_fp32"]["real:all"].values())
+assert "graph k=3 v8192" in d13["bench"]["gpu0"]["real:all"] and "graph k=3 v8192" in d13["bench"]["gpu1"]["real:all"]
+assert "(new head)" in txt and "decoder A/B" not in txt and "k=3: step - AR step" in txt, txt
 
 print("\nDRY RUN OK")
