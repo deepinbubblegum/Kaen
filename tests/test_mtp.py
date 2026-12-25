@@ -14,7 +14,8 @@ from kaen.models.mtp import MTPLM, ar_greedy, liger_ce, speculative_greedy
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 from kaen.utils.amp import autocast_dtype  # noqa: E402
-from train_ar_baseline import BlockData, ddp_setup, evaluate, lr_lambda, make_optimizer, set_mtp_phase, strip_prefix  # noqa: E402
+from train_ar_baseline import (BlockData, ddp_setup, evaluate, load_init, lr_lambda, make_optimizer,  # noqa: E402
+                               set_mtp_phase, strip_prefix)
 
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -529,6 +530,41 @@ def test_frozen_trunk_trains_only_the_mtp_heads(dev, monkeypatch):
     assert torch.equal(model.last["main"][0], ar.last["main"][0]) and "mtp2_sl" in model.last
 
 
+@pytest.mark.parametrize("src_depth", [0, 2])
+def test_init_from_loads_the_trunk_and_the_heads_it_has(src_depth, tmp_path):
+    """train.init_from into a depth-3 model with freeze_trunk (round 10: D=3 heads on round 9's frozen D=2 run):
+    the trunk and heads 1..src_depth load bit for bit, the other heads keep their own random init, and training
+    steps move every MTP param and no trunk param (100% of the AR weights locked)."""
+    src = tiny(depth=src_depth, seed=1)
+    torch.save({"model": src.state_dict()}, tmp_path / "src.pt")
+    model, init = tiny(depth=3, seed=2), tiny(depth=3, seed=2).state_dict()  # init: model's own random weights
+    model.freeze_trunk()
+    msg = load_init(model, str(tmp_path / "src.pt"), "cpu")
+    assert msg.endswith({0: "loaded, MTP heads 1, 2, 3 fresh", 2: "loaded, MTP heads 1, 2 loaded, 3 fresh"}[src_depth])
+    got, want = model.state_dict(), src.state_dict()
+    assert all(torch.equal(got[k], v) for k, v in want.items())
+    fresh = {k for k in got if k.startswith("mtp.") and int(k.split(".")[1]) >= src_depth}
+    assert got.keys() - want.keys() == fresh and all(torch.equal(got[k], init[k]) for k in fresh)  # own random init
+    assert not torch.equal(got["mtp.2.proj.weight"], got["mtp.1.proj.weight"])
+    trunk = [n for n, _ in model.named_parameters() if not n.startswith("mtp.")]
+    assert trunk and all(not p.requires_grad for n, p in model.named_parameters() if n in trunk)
+    assert all(p.requires_grad for n, p in model.named_parameters() if n.startswith("mtp."))
+    before = {n: p.detach().clone() for n, p in model.named_parameters()}
+    opt = make_optimizer(model, {"weight_decay": 0.1, "lr": 1e-2, "betas": [0.9, 0.95], "fused_adamw": False})
+    ids = torch.randint(1, V, (4, 33), generator=torch.Generator().manual_seed(8))
+    for _ in range(2):
+        opt.zero_grad(set_to_none=True)
+        model(ids)[0].backward()
+        opt.step()
+    assert set(model.last) == {"mtp1", "mtp2", "mtp3"}
+    for n, p in model.named_parameters():
+        assert torch.equal(p, before[n]) == (n in trunk), n
+    if src_depth:  # a head the checkpoint has only part of: refused, not silently half random
+        torch.save({"model": {k: v for k, v in want.items() if k != "mtp.1.proj.weight"}}, tmp_path / "bad.pt")
+        with pytest.raises(AssertionError, match="not this model"):
+            load_init(tiny(depth=3), str(tmp_path / "bad.pt"), "cpu")
+
+
 def test_chunked_ce_with_a_frozen_weight_gives_the_same_input_gradient():
     """_LinearCrossEntropy skips dW for a weight that needs no grad; dX is unchanged, bit for bit."""
     g = torch.Generator().manual_seed(3)
@@ -879,7 +915,7 @@ def test_trainer_trains_mtp_heads_on_a_frozen_ar_checkpoint(tmp_path):
     ar, rec_ar, _ = _train(tmp_path, "ar", 1, 4, *data, "model.mtp_depth=0")
     heads = ["model.mtp_depth=2", "model.mtp_vocab=16", "train.freeze_trunk=true"]
     ck, rec, log = _train(tmp_path, "heads", 1, 4, *data, *heads, f"train.init_from={tmp_path / 'ar' / 'ckpt.pt'}")
-    assert "[init]" in log and "trunk frozen" in log and "MTP modules fresh" in log
+    assert "[init]" in log and "trunk frozen" in log and "every trunk weight loaded, MTP heads 1, 2 fresh" in log
     assert all(torch.equal(ck["model"][k], v) for k, v in ar["model"].items())
     assert {k.split(".")[1] for k in ck["model"].keys() - ar["model"].keys()} == {"0", "1"}  # mtp.0.*, mtp.1.*
     assert all(g["mtp"] for g in ck["optimizer"]["param_groups"])

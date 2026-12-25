@@ -62,7 +62,7 @@ PROMPTS = {
 
 # --profile-step trunk parts that add up to the trunk ("other" = the rest), then the head
 PARTS = ["trunk (all blocks)", "per-forward RoPE cos / sin + bias", "matmuls", "attention (SDPA, shared bias)",
-         "q cast + GQA layout, y copy", "RMSNorm (F.rms_norm)", "RoPE", "other (casts, residual, SwiGLU, KV writes)",
+         "q cast + GQA fold / unfold", "RMSNorm (F.rms_norm)", "RoPE", "other (casts, residual, SwiGLU, KV writes)",
          "lm_head + penalty + argmax"]
 
 
@@ -166,25 +166,24 @@ def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | 
             ids = torch.randint(1, V, (T,), generator=gen).to(dev)
             x, xc, hc, h = rnd(1, T, C, dtype=ar.hdt), rnd(1, T, C, dtype=cd), rnd(1, T, hid, dtype=cd), rnd(1, T, C, dtype=ar.hdt)
             cos, sin, bias = ar._ctx(pos)
-            qk = F.linear(xc, ar.lin_w[a0.qkv]).view(1, T, H + 2 * Hkv, Dh)[:, :, : H + Hkv]
-            qkn_t = ar._qk_norm(a0, qk) if qkn else qk
-            q = ar._rope(qkn_t, cos, sin).transpose(1, 2)[:, :H]
-            qa = q.to(cd, memory_format=torch.contiguous_format).reshape(1, Hkv, G * T, Dh)
+            qkv = F.linear(xc, ar.lin_w[a0.qkv]).view(1, T, H + 2 * Hkv, Dh)
+            qkn_t = ar._qk_norm(a0, qkv) if qkn else qkv
+            q = ar._rope(qkn_t, cos, sin)[:, :, :H]
+            qa = ar._fold_q(q)
             y = F.scaled_dot_product_attention(qa, *ar.kv[0], attn_mask=bias)
-            layout = lambda q=q, y=y, T=T: (q.to(cd, memory_format=torch.contiguous_format).reshape(1, Hkv, G * T, Dh),  # noqa: E731
-                                            y.reshape(1, Hkv, G, T, Dh).reshape(1, H, T, Dh).transpose(1, 2).reshape(1, T, C))
+            layout = lambda q=q, y=y, T=T: (ar._fold_q(q), ar._unfold_y(y, T))  # noqa: E731
             copies = sum(o.data_ptr() not in (q.data_ptr(), y.data_ptr()) for o in layout())  # 0 = both views
             seen = torch.zeros(T, V, dtype=torch.bool, device=dev)
             parts = {
                 "trunk (all blocks)": lambda: ar._trunk(ids, pos),
                 "per-forward RoPE cos / sin + bias": lambda: ar._ctx(pos),
-                "matmuls": lambda: [F.linear(i, ar.lin_w[m]) for b in L for m, i in (
-                    (b.attn.qkv, xc), (b.attn.out, xc), (b.mlp.w_gate, xc), (b.mlp.w_up, xc), (b.mlp.w_down, hc))],
+                "matmuls": lambda: [F.linear(i, w) for b in L for w, i in (
+                    (ar.lin_w[b.attn.qkv], xc), (ar.lin_w[b.attn.out], xc), (ar.gate_up[b], xc), (ar.lin_w[b.mlp.w_down], hc))],
                 "attention (SDPA, shared bias)": lambda: [
                     F.scaled_dot_product_attention(qa, *kv, attn_mask=bias) for kv in ar.kv],
-                "q cast + GQA layout, y copy": (lambda: [layout() for _ in L]) if copies else None,
+                "q cast + GQA fold / unfold": (lambda: [layout() for _ in L]) if copies else None,
                 "RMSNorm (F.rms_norm)": lambda: [(b.norm1(x), b.norm2(x),
-                                                  *((ar._qk_norm(b.attn, qk),) if qkn else ())) for b in L],
+                                                  *((ar._qk_norm(b.attn, qkv),) if qkn else ())) for b in L],
                 "RoPE": lambda: [ar._rope(qkn_t, cos, sin) for _ in L],
             }
             col = f"T={T}"
@@ -195,7 +194,7 @@ def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | 
 
             # not in the sum: the code before (a bool mask repeated, RoPE per block) and forced backends
             mask = torch.arange(ar.S, device=dev)[None] <= pos[:, None]
-            qh, kh = qk[:, :, :H].transpose(1, 2), qk[:, :, H:].transpose(1, 2)
+            qh, kh = qkv[:, :, :H].transpose(1, 2), qkv[:, :, H : H + Hkv].transpose(1, 2)
             qhn, khn = (a0.q_norm(qh), a0.k_norm(kh)) if qkn else (qh, kh)  # what the old RoPE got
 
             def backend(b, qa=qa, bias=bias):
@@ -205,7 +204,7 @@ def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | 
                 return fn
             alts = {
                 "SDPA, bool mask repeated per block (before)": lambda: [
-                    F.scaled_dot_product_attention(qa, *kv, attn_mask=mask.repeat(G, 1)) for kv in ar.kv],
+                    F.scaled_dot_product_attention(qa, *kv, attn_mask=mask.repeat_interleave(G, 0)) for kv in ar.kv],
                 "SDPA forced mem-efficient": backend(SDPBackend.EFFICIENT_ATTENTION),
                 "SDPA forced math": backend(SDPBackend.MATH),
                 "RoPE per block (before)": lambda: [(b.attn.rope.rotate(qhn, pos), b.attn.rope.rotate(khn, pos)) for b in L],

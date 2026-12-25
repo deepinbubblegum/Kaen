@@ -192,6 +192,20 @@ def evaluate(model: nn.Module, data: BlockData, tc: dict, amp) -> dict:
     return {k: v / n for k, v in sums.items()}
 
 
+def load_init(model: MTPLM, path: str, device) -> str:
+    """train.init_from: every trunk weight from path's checkpoint, and the MTP heads it has (a shallower MTP run
+    warm-starts heads 1..its depth; deeper heads keep their random init). Returns the log line."""
+    state = strip_prefix(torch.load(path, map_location=device, weights_only=False)["model"])
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    head = lambda k: int(k.split(".")[1]) + 1  # noqa: E731  (mtp.0.* = head 1, t+2)
+    fresh = sorted({head(k) for k in missing if k.startswith("mtp.")})
+    loaded = sorted({head(k) for k in state if k.startswith("mtp.")})
+    assert not unexpected and all(k.startswith("mtp.") for k in missing) and not set(fresh) & set(loaded), \
+        f"train.init_from {path}: not this model's trunk / heads (missing {missing[:3]}, unexpected {unexpected[:3]})"
+    parts = [f"{', '.join(map(str, hs))} {what}" for hs, what in ((loaded, "loaded"), (fresh, "fresh")) if hs]
+    return f"[init] {path}: every trunk weight loaded" + (", MTP heads " + ", ".join(parts) if parts else "")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default="configs/ar_baseline_mini.yaml")
@@ -228,11 +242,7 @@ def main():
             "train.freeze_trunk needs train.init_from, model.mtp_depth > 0 and no train.mtp_start_frac"
         model.freeze_trunk()
     if init and not (args.resume and os.path.exists(ckpt_path)):  # resume: its checkpoint holds every weight
-        missing, unexpected = model.load_state_dict(
-            strip_prefix(torch.load(init, map_location=device, weights_only=False)["model"]), strict=False)
-        assert not unexpected and all(k.startswith("mtp.") for k in missing), \
-            f"train.init_from {init}: not this model's trunk (missing {missing[:3]}, unexpected {unexpected[:3]})"
-        print(f"[init] {init}: every trunk weight loaded" + (", MTP modules fresh" if missing else ""))
+        print(load_init(model, init, device))
     kind = f"AR + MTP depth {depth}" if depth else "AR baseline"
     amp_desc = {None: "fp32", torch.bfloat16: "bf16", torch.float16: "fp16 + GradScaler"}[amp_dtype]
     train_n = sum(p.numel() for p in model.parameters() if p.requires_grad)

@@ -166,11 +166,44 @@ def test_16bit_static_trunk_drifts_no_more_than_autocast(qk_norm):
 
 
 @pytest.mark.parametrize("dev", ["cpu", pytest.param("cuda", marks=needs_cuda)])
+@pytest.mark.parametrize("T", [1, 3])
+def test_block_layouts_are_views(dev, T):
+    """What makes _block copy-free: q / k norm and RoPE run on the contiguous qkv output; the folded q is its cast,
+    then a view; SDPA's output is the out projection's input as it is (the memory-efficient kernel on CUDA, the
+    flash kernel on CPU, lay it out [T*G, H_kv, Dh]). And the (g, j) head order changes nothing: the decoder's
+    block equals the eager TransformerBlock's attention over the same positions."""
+    torch.manual_seed(0)
+    model = tiny(1, qk_norm=True).to(dev).eval()
+    dt = torch.float16 if dev == "cuda" else None
+    dec = StaticDecoder(model, 4, dtype=dt, cuda_graph=False, max_len=16)
+    blk, a = model.layers[0], model.layers[0].attn
+    H, Hkv, Dh = a.n_heads, a.n_kv_heads, a.head_dim
+    x = torch.randn(1, T, H * Dh, device=dev)
+    pos = torch.arange(T, device=dev)
+    cos, sin, bias = dec._ctx(pos)
+    qkv = dec._lin(a.qkv, blk.norm1(x)).view(1, T, H + 2 * Hkv, Dh)
+    r = dec._rope(dec._qk_norm(a, qkv), cos, sin)
+    assert r.is_contiguous()
+    q = r[:, :, :H].to(dec.cd).contiguous()  # fp32: .to(memory_format=contiguous) keeps a strided slice as it is
+    qa = dec._fold_q(q)
+    assert qa.data_ptr() == q.data_ptr() and qa.shape == (1, Hkv, T * dec.G, Dh)
+    y = torch.nn.functional.scaled_dot_product_attention(qa, *dec.kv[0], attn_mask=bias)
+    assert dec._unfold_y(y, T).data_ptr() == y.data_ptr()
+    kv = [t.clone() for t in dec.kv[0]]
+    with torch.no_grad(), torch.autocast(dev, dtype=dt, enabled=dt is not None):
+        ref = blk(x, is_causal=True)
+        _, ref_kv = a(blk.norm1(x), is_causal=True)  # key heads keep their order: the cache holds eager's keys / values
+    out = dec._block(blk, x, pos, kv, (cos, sin, bias))
+    tol = dict(atol=2e-2, rtol=2e-2) if dt else dict(atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(out, ref.float(), **tol)
+    for got, want in zip(kv, ref_kv):
+        torch.testing.assert_close(got[:, :, :T].float(), want.float(), **tol)
+
+
+@pytest.mark.parametrize("dev", ["cpu", pytest.param("cuda", marks=needs_cuda)])
 def test_profile_step_times_every_piece(dev, trained, capsys):
     """bench_mtp_decode --profile-step: every step piece of every draft_k and every trunk part at T = 1..3 gets a
-    time (on CUDA each piece captured and replayed as its own graph), and the end-to-end decode its prefill and loop.
-    q's layout copy and y's copy back happen at T > 1; at T = 1 both are views on CPU (fp32), while on CUDA the fp16
-    cast and SDPA's output layout copy there too."""
+    time (on CUDA each piece captured and replayed as its own graph), and the end-to-end decode its prefill and loop."""
     from bench_mtp_decode import PARTS, print_profile, profile_step
     model = copy.deepcopy(tiny(2, qk_norm=True)).to(dev).eval()
     prompts = [torch.randint(1, V, (1, n), generator=torch.Generator().manual_seed(n)).to(dev) for n in (9, 5)]
@@ -180,8 +213,8 @@ def test_profile_step_times_every_piece(dev, trained, capsys):
                               "step (one graph)", "sum of pieces", *(["AR step (cold)"] if dev == "cuda" else [])}
     assert set(p["step"]["window(2)"]) == {"k=2"} and set(p["step"]["verify"]) == {"k=1", "k=2"}
     assert list(p["trunk"]) == PARTS and all(set(d) == {"T=1", "T=2", "T=3"} for d in p["trunk"].values())
-    copies = p["trunk"]["q cast + GQA layout, y copy"]
-    assert copies["T=2"] > 0 and copies["T=3"] > 0 and (dev == "cuda" or copies["T=1"] == 0)
+    copies = p["trunk"]["q cast + GQA fold / unfold"]  # timed when it copies: q's cast (CUDA fp16), q's slice (T > 1)
+    assert copies["T=2"] > 0 and copies["T=3"] > 0 and (copies["T=1"] > 0) == (dev == "cuda"), copies
     alt = p["alt"]
     assert len(alt) == 4 and alt["SDPA forced math"]["T=2"] > 0 and alt["RoPE per block (before)"]["T=1"] > 0
     assert (alt["SDPA forced mem-efficient"]["T=1"] is None) == (dev == "cpu")  # no mem-efficient kernel on CPU
@@ -192,7 +225,7 @@ def test_profile_step_times_every_piece(dev, trained, capsys):
     assert all(torch.isfinite(torch.tensor(nums)))
     print_profile(p, [1, 2])
     out = capsys.readouterr().out
-    assert "k=1: step - AR step" in out and "k=2: step - AR step" in out and "q cast + GQA layout" in out
+    assert "k=1: step - AR step" in out and "k=2: step - AR step" in out and "q cast + GQA fold" in out
     assert "end to end, 2 prompts" in out and "k=2: loop step =" in out
     assert ("AR step (cold)" in out) == (dev == "cuda")  # CUDA: timed first, then ~1 s of warm-up
 

@@ -8,9 +8,14 @@ Static shapes:
   -inf elsewhere", so stale slots (rejected drafts, an earlier prompt) are never read and the step's shapes never
   change.
 - Per forward, not per block: the bias and the RoPE cos / sin at the forward's positions are built once and shared
-  by all its blocks. q_norm and k_norm run as one F.rms_norm call over the q and k heads.
+  by all its blocks. q_norm and k_norm run as one F.rms_norm call, RoPE as one call, over every head of the qkv
+  output (v's results unused): contiguous at any T, so neither copies (a q / k slice is strided once T > 1).
 - GQA without repeat_interleave: the G query heads that share a KV head are folded into the query length
-  ([1, H_kv, G*T, Dh] against [1, H_kv, S, Dh]), which any SDPA backend runs (T4 has no Flash for enable_gqa).
+  ([1, H_kv, T*G, Dh] against [1, H_kv, S, Dh], rows t*G + g), which any SDPA backend runs (T4 has no Flash for
+  enable_gqa). The decoder's copies of qkv / out store the query heads in (g, j) order (head j*G + g at g*H_kv + j),
+  so the folded q is a view of the qkv output's layout and the memory-efficient kernel's output ([T*G, H_kv, Dh] in
+  memory) is the out projection's input as it is: no layout copy on either side, at any T.
+- SwiGLU's gate and up projections run as one matmul (their weights stacked once).
 - Speculative step: MTP module k recomputes a fixed window of the last D + k positions every step (D = draft
   depth). That covers every position whose inputs changed since its last step (at most D + 1 new tokens, plus
   the k - 1 positions that read drafts), so no data-dependent lengths are left. The verify forward checks D + 1 tokens.
@@ -68,10 +73,18 @@ class StaticDecoder:
         rdt = torch.promote_types(cd, a0.q_norm.weight.dtype) if a0.q_norm is not None else cd
         self.cos = rope.cos.to(rdt)
         self.sin = torch.cat([-rope.sin[:, :half], rope.sin[:, half:]], -1).to(rdt)  # rotate_half's sign, for roll
-        self.qk_w = {b.attn: torch.cat([b.attn.q_norm.weight.expand(b.attn.n_heads, -1),
-                                        b.attn.k_norm.weight.expand(b.attn.n_kv_heads, -1)])
-                     for b in blocks if b.attn.q_norm is not None}
-        assert all(b.attn.q_norm.eps == b.attn.k_norm.eps for b in blocks if b.attn.q_norm is not None)
+        H, Hkv, Dh = a0.n_heads, a0.n_kv_heads, a0.head_dim
+        heads = torch.cat([torch.arange(H).view(Hkv, self.G).t().reshape(-1), torch.arange(H, H + 2 * Hkv)]).to(dev)
+        self.qk_w, self.gate_up = {}, {}
+        for b in blocks:  # query heads in (g, j) order: see the module docstring
+            a, w, wo = b.attn, self.lin_w[b.attn.qkv], self.lin_w[b.attn.out]
+            self.lin_w[a.qkv] = w.view(H + 2 * Hkv, Dh, -1)[heads].reshape(w.shape)
+            self.lin_w[a.out] = wo.view(-1, H, Dh)[:, heads[:H]].reshape(wo.shape)
+            self.gate_up[b] = torch.cat([self.lin_w.pop(b.mlp.w_gate), self.lin_w.pop(b.mlp.w_up)])
+            if a.q_norm is not None:  # v's heads: weight 1 (their norm is computed, never used)
+                assert a.q_norm.eps == a.k_norm.eps
+                self.qk_w[a] = torch.cat([a.q_norm.weight.expand(H, -1), a.k_norm.weight.expand(Hkv, -1),
+                                          torch.ones_like(a.k_norm.weight).expand(Hkv, -1)])
         kv = lambda: (torch.zeros(1, a0.n_kv_heads, self.S, a0.head_dim, dtype=cd, device=dev),  # noqa: E731
                       torch.zeros(1, a0.n_kv_heads, self.S, a0.head_dim, dtype=cd, device=dev))
         self.kv = [kv() for _ in model.layers]
@@ -88,8 +101,13 @@ class StaticDecoder:
             self.toks = L(self.S + self.D + 2)  # t_0 .. t_{n+1}, then the drafts
             self.seen_d = torch.zeros(self.head.K + 1, dtype=torch.bool, device=dev)
             self.dseen = torch.zeros_like(self.seen_d)
-            self.win = [torch.arange(self.D + k, device=dev) for k in range(1, self.D + 1)]
+            # window k: positions n + 1 - D - k .. n, as n + win[k - 1]
+            self.win = [torch.arange(1 - self.D - k, 1, device=dev) for k in range(1, self.D + 1)]
             self.arD1 = torch.arange(self.D + 1, device=dev)
+            self.arD1p1 = self.arD1 + 1
+            self.true = torch.ones((), dtype=torch.bool, device=dev)
+            self.tri = torch.tril_indices(self.D + 1, self.D + 1, device=dev)  # (row j, token i <= j) of seen_j
+            self.miss = torch.ones(self.D + 1, dtype=torch.uint8, device=dev)  # [D] = 1: a stop after the drafts
             logs = max_new + self.D + 2  # every step commits >= 1 token (+ the warm-up steps before the first decode)
             self.acc_log, self.draft_log = L(logs), L(logs, self.D)
         else:
@@ -101,9 +119,10 @@ class StaticDecoder:
     def _lin(self, mod: nn.Linear, x: torch.Tensor) -> torch.Tensor:
         return F.linear(x.to(self.cd), self.lin_w[mod])
 
-    def _qk_norm(self, a: Attention, qk: torch.Tensor) -> torch.Tensor:
-        """q_norm on the H query heads and k_norm on the H_kv key heads of qk [B, T, H + H_kv, Dh], in one call."""
-        return F.rms_norm(qk, (a.head_dim,), eps=a.q_norm.eps) * self.qk_w[a]
+    def _qk_norm(self, a: Attention, qkv: torch.Tensor) -> torch.Tensor:
+        """q_norm on the H query heads and k_norm on the H_kv key heads of qkv [B, T, H + 2 H_kv, Dh], in one call
+        (on v's heads too: unused)."""
+        return F.rms_norm(qkv, (a.head_dim,), eps=a.q_norm.eps) * self.qk_w[a]
 
     @staticmethod
     def _rope(qk: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -112,10 +131,24 @@ class StaticDecoder:
 
     def _ctx(self, pos: torch.Tensor):
         """What every block of one forward at positions pos [T] shares: RoPE cos / sin [T, 1, Dh] and the attention
-        bias [G*T, S] (rows g*T + t: the GQA fold of _block)."""
-        bias = torch.zeros(self.G * pos.shape[0], self.Sp, dtype=self.cd, device=self.dev)
-        bias.masked_fill_(self.arSp > pos.repeat(self.G)[:, None], float("-inf"))
-        return self.cos.index_select(0, pos)[:, None], self.sin.index_select(0, pos)[:, None], bias[:, : self.S]
+        bias [T*G, S] (rows t*G + g: the GQA fold of _block)."""
+        bias = torch.zeros(pos.shape[0], self.G, self.Sp, dtype=self.cd, device=self.dev)
+        bias.masked_fill_(self.arSp > pos[:, None, None], float("-inf"))
+        return (self.cos.index_select(0, pos)[:, None], self.sin.index_select(0, pos)[:, None],
+                bias.view(-1, self.Sp)[:, : self.S])
+
+    def _fold_q(self, q: torch.Tensor) -> torch.Tensor:
+        """q [B, T, H, Dh] (heads in (g, j) order) -> [B, H_kv, T*G, Dh], rows t*G + g of KV head j. One copy: the
+        16-bit cast; in fp32 (the cast keeps a strided slice as it is) the reshape, at T > 1. Otherwise views."""
+        B, T, H, Dh = q.shape
+        q = q.to(self.cd, memory_format=torch.contiguous_format).view(B, T, self.G, H // self.G, Dh)
+        return q.permute(0, 3, 1, 2, 4).reshape(B, H // self.G, T * self.G, Dh)
+
+    @staticmethod
+    def _unfold_y(y: torch.Tensor, T: int) -> torch.Tensor:
+        """SDPA's output [B, H_kv, T*G, Dh] -> [B, T, C] in the (g, j) head order: a view of the memory-efficient
+        kernel's output (laid out [B, T*G, H_kv, Dh]); a copy from backends that lay it out as its shape."""
+        return y.transpose(1, 2).reshape(y.shape[0], T, -1)
 
     def _block(self, blk, x: torch.Tensor, pos: torch.Tensor, kv, ctx) -> torch.Tensor:
         """TransformerBlock at absolute positions pos [T] over the static cache kv; ctx = _ctx(pos)."""
@@ -123,19 +156,14 @@ class StaticDecoder:
         B, T, C = x.shape
         H, Hkv, Dh = a.n_heads, a.n_kv_heads, a.head_dim
         qkv = self._lin(a.qkv, blk.norm1(x)).view(B, T, H + 2 * Hkv, Dh)
-        qk, v = qkv[:, :, : H + Hkv], qkv[:, :, H + Hkv :]
-        if a.q_norm is not None:
-            qk = self._qk_norm(a, qk)
-        q, k = self._rope(qk, cos, sin).transpose(1, 2).split([H, Hkv], 1)
-        kv[0].index_copy_(2, pos, k.to(self.cd))
-        kv[1].index_copy_(2, pos, v.transpose(1, 2))
-        # query heads j*G .. j*G+G-1 share KV head j (as repeat_interleave): fold them into rows; one cast + layout copy
-        q = q.to(self.cd, memory_format=torch.contiguous_format).reshape(B, Hkv, self.G * T, Dh)
-        y = F.scaled_dot_product_attention(q, kv[0], kv[1], attn_mask=bias)
-        y = y.reshape(B, Hkv, self.G, T, Dh).reshape(B, H, T, Dh).transpose(1, 2).reshape(B, T, C)
-        x = x + self._lin(a.out, y)
-        h, mlp = blk.norm2(x), blk.mlp
-        return x + self._lin(mlp.w_down, F.silu(self._lin(mlp.w_gate, h)) * self._lin(mlp.w_up, h))
+        r = self._rope(self._qk_norm(a, qkv) if a.q_norm is not None else qkv, cos, sin)  # v's heads: unused
+        kv[0].index_copy_(2, pos, r[:, :, H : H + Hkv].transpose(1, 2).to(self.cd))
+        kv[1].index_copy_(2, pos, qkv[:, :, H + Hkv :].transpose(1, 2))
+        y = F.scaled_dot_product_attention(self._fold_q(r[:, :, :H]), kv[0], kv[1], attn_mask=bias)
+        x = x + self._lin(a.out, self._unfold_y(y, T))
+        gu = F.linear(blk.norm2(x).to(self.cd), self.gate_up[blk])  # [.., gate | up]
+        hid = gu.shape[-1] // 2
+        return x + self._lin(blk.mlp.w_down, F.silu(gu[..., :hid]) * gu[..., hid:])
 
     def _trunk(self, ids: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         x, ctx = self.m.tok_emb(ids)[None], self._ctx(pos)
@@ -171,33 +199,35 @@ class StaticDecoder:
         self.dseen.index_fill_(0, self.head.slots(self.toks.index_select(0, self.n + 1)), True)
 
     def _window(self, k: int):
-        self._module(k, (self.n + 1 - self.D - k + self.win[k - 1]).clamp_min(0))  # last D + k positions .. n
+        self._module(k, (self.n + self.win[k - 1]).clamp_min(0))  # last D + k positions .. n
 
     def _draft(self, k: int):
         h = self.mods[k - 1].out_norm(self.H[k].index_select(1, self.n))
         tok, slot = self.head.pick(h, self.dseen, self.pen)
-        self.toks.index_copy_(0, self.n + 1 + k, tok.view(1))
+        self.toks.index_copy_(0, self.n + (1 + k), tok.view(1))
         self.dseen.index_fill_(0, slot.view(-1), True)
 
     def _verify(self):
         """Check t_{n+1} and the drafts in one forward. Commits on the device."""
-        D, V, K = self.D, self.V, self.head.K
-        vpos = self.n + 1 + self.arD1
+        D, K = self.D, self.head.K
+        vpos = self.n + self.arD1p1
         v_in = self.toks.index_select(0, vpos)  # t_{n+1}, drafts
         hv = self._trunk(v_in, vpos)
         self.H[0].index_copy_(1, vpos, hv.to(self.hdt))
-        onehot = torch.zeros(D + 1, V, dtype=torch.int32, device=self.dev).scatter_(1, v_in[:, None], 1)
-        seen_j = self.seen | (onehot.cumsum(0) > 0)  # [D+1, V]: history of each checked position
+        seen_j = self.seen.expand(D + 1, -1).clone()  # [D+1, V]: history of each checked position
+        seen_j.index_put_((self.tri[0], v_in.index_select(0, self.tri[1])), self.true)
         g = _pick(self._main_logits(hv)[0], seen_j, self.pen)  # main's choice for t_{n+2} .. t_{n+2+D}
-        a = (g[:D] == v_in[1:]).int().cumprod(0).sum().view(1)
+        self.miss[:D] = g[:D] != v_in[1:]
+        a = self.miss.argmax().view(1)  # the first miss (D: none) = the accepted drafts
         self.out.index_copy_(0, self.o + self.arD1, v_in)
-        self.seen.copy_(seen_j.index_select(0, a)[0])
+        torch.index_select(seen_j, 0, a, out=self.seen.view(1, -1))
         self.seen_d.index_fill_(0, torch.where(self.arD1 <= a, self.head.slots(v_in), K), True)
         self.acc_log.index_copy_(0, self.s, a)
         self.draft_log.index_copy_(0, self.s, v_in[None, 1:])
         p = g.index_select(0, a)
-        self.o.add_(a + 1)
-        self.n.add_(a + 1)
+        a1 = a + 1
+        self.o.add_(a1)
+        self.n.add_(a1)
         self.s.add_(1)
         self.toks.index_copy_(0, self.n + 1, p)
         self.out.index_copy_(0, self.o, p)
