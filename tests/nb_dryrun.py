@@ -13,7 +13,7 @@ cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
 settings, setup, _env, phase_cell = cells
 helpers = setup[setup.index('CFG = "configs'):]
 OUT = tempfile.mkdtemp().replace("\\", "/")
-FAIL_GRAPH, CMDS, FAIL = set(), [], set()  # FAIL: "liger" (not installable) / "compile" (Inductor crashes)  # amp dtypes whose CUDA graph smoke test crashes; every command run
+FAIL_GRAPH, CMDS, FAIL, LANES = set(), [], set(), []  # LANES: {gpu: job names} of every lanes() call  # FAIL: "liger" (not installable) / "compile" (Inductor crashes)  # amp dtypes whose CUDA graph smoke test crashes; every command run
 
 
 def arg(cmd, flag):
@@ -198,6 +198,8 @@ def phase(name, extra=""):
     ns.update(OUT=OUT, CKPT=f"{OUT}/checkpoints/{name}", LOGS=f"{OUT}/logs/{name}", COMMIT="abc1234",
               TRAIN_BIN="/x/train.bin", VAL_BIN="/x/val.bin", OUT_DTYPE=True)
     exec(helpers, ns)
+    lanes = ns["lanes"]
+    ns["lanes"] = lambda plan, **kw: LANES.append({g: [j[0] for j in js] for g, js in plan.items()}) or lanes(plan, **kw)
     ns["run"] = fake_run
     ns["subprocess"] = FakeSubprocess
     ns["torch"] = FakeTorch
@@ -356,7 +358,7 @@ CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     d6 = phase("DEV", f'DEV_FROM = "{OUT}/input"\n{R9}DEV_N = 1000\nDEV_GPU0_ARGS = HEADS\nDEV_GPU1_ARGS = ["@gpu1"]\nDEV_FP32 = []\nDEV_PROBE = []\n'
-                      'DEV_PROFILE = ["gpu1"]')
+                      'DEV_PROFILE = DEV_FP16 = ["gpu1"]')
 print(buf.getvalue())
 c, txt = dict(CMDS), buf.getvalue()
 assert [n for n, _ in CMDS] == ["gpu0", "gpu0_bench", "gpu1_bench", "gpu1_profile"] and all(d6["status"].values()), CMDS
@@ -431,7 +433,7 @@ assert arg(pb, "--draft-vocab") == ["8192"] and arg(pb, "--real") == ["40"] and 
 assert sorted(d8["bench"]) == ["gpu1", "gpu1_fp32"] and sorted(d8["probe"]) == sorted(d8["profile"]) == ["gpu1"], (sorted(d8["bench"]), sorted(d8["probe"]), sorted(d8["profile"]))
 assert d8["probe"]["gpu1"]["real:all"]["tok_fwd"]["tree 5"] > d8["probe"]["gpu1"]["real:all"]["tok_fwd"]["k=2"]
 assert "gpu1 [tree probe] fp16" in txt and "tree 5 / k=2" in txt and "gpu1 [profile]" in txt, txt
-print("\n================ DEV 2lane, the Settings defaults (round 10: D=3 heads from @gpu1 | bench-only @gpu1) ================")
+print("\n================ DEV 2lane, round 10 (D=3 heads from @gpu1 | bench-only @gpu1) ================")
 IN10 = f"{OUT}/input10/round9-output"  # round 9's output as a Private Dataset: both lanes D=2 at step 2600
 for lane in ("gpu0", "gpu1"):
     os.makedirs(f"{IN10}/checkpoints/DEV/{lane}")
@@ -447,7 +449,10 @@ json.dump({"bench": {"gpu1": {"real:all": {d: {"n": 40, "tok_s": t, "speedup": t
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    d10 = phase("DEV", f'DEV_FROM = "{OUT}/input10"')
+    d10 = phase("DEV", f'DEV_FROM = "{OUT}/input10"\nHEADS = ["model.mtp_depth=3", "model.mtp_ce_frac=1.0", '
+                       '"model.mtp_vocab=8192", "train.init_from=@gpu1", "train.freeze_trunk=true", "train.warmup_steps=50", '
+                       '"train.eval_every=500", "train.lr=3e-3"]\nDEV_GPU0_ARGS = HEADS\nDEV_GPU1_ARGS = ["@gpu1"]\n'
+                       'DEV_FP16 = DEV_FP32 = DEV_PROFILE = ["gpu1"]\nDEV_PROBE = []')
 print(buf.getvalue())
 names, c, txt = [n for n, _ in CMDS], dict(CMDS), buf.getvalue()
 # gpu1's fp32 bench (lossless check) beside gpu0's training; its timed bench and profile after it
@@ -472,5 +477,36 @@ i_ev = fake_heads(4.046729, 2, True)  # @gpu1 at 2600: t+2 / t+3 get deltas
 assert f"    t+2: loss {ev['val/mtp1_loss']:.3f} ({ev['val/mtp1_loss'] - i_ev['val/mtp1_loss']:+.3f}) acc 0.280 (+0.000) | top-8192 loss" in txt, txt
 assert "gpu1 decoder A/B on @gpu1's checkpoint: input run (40 contexts)" in txt and "tok/s  650.8 ->" in txt, txt
 assert "gpu1 [profile]" in txt and "k=3: step - AR step" not in txt, txt  # gpu1 is depth 2: k = 1, 2 only
+print("\n================ DEV 2lane, the Settings defaults (round 11: bench only on @gpu0, fp32 | profile) ================")
+IN11 = f"{OUT}/input11/round10-output"  # round 10's output as a Private Dataset: gpu0 only (D=3, step 2600)
+os.makedirs(f"{IN11}/checkpoints/DEV/gpu0")
+json.dump({"model": 1, "step": 2600, "config": {"model": {"mtp_depth": 3}}}, open(f"{IN11}/checkpoints/DEV/gpu0/ckpt.pt", "w"))
+with open(f"{IN11}/checkpoints/DEV/gpu0/metrics.jsonl", "w") as m:
+    for s in (500, 1000, 1500, 2000, 2500, 2600):
+        m.write(json.dumps({"step": s, "train_time": s * 0.114, "val/loss": 4.046729, "val/acc": 0.3,
+                            **fake_heads(4.046729 + 0.5 * (1 - s / 2600), 3, True)}) + "\n")
+json.dump({"bench": {"gpu0": {"real:all": {d: {"n": 40, "tok_s": t, "speedup": t / 541.0, "tok_fwd": f}
+                                           for d, t, f in (("graph AR", 541.0, 1.0), ("graph k=1 v8192", 666.5, 1.65),
+                                                           ("graph k=2 v8192", 721.5, 2.04), ("graph k=3 v8192", 738.4, 2.35))}}}},
+          open(f"{IN11}/results_DEV.json", "w"))
+CMDS.clear()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    d11 = phase("DEV", f'DEV_FROM = "{OUT}/input11"')
+print(buf.getvalue())
+c, txt, ck0 = dict(CMDS), buf.getvalue(), [f"{IN11}/checkpoints/DEV/gpu0/ckpt.pt"]
+assert LANES[-2:] == [{"0": ["gpu0_fp32_bench"], "1": ["gpu1_profile"]}, {}], LANES[-2:]  # side by side: nothing trains
+assert sorted(c) == ["gpu0_fp32_bench", "gpu1_profile"] and all(d11["status"].values()), (sorted(c), d11["status"])
+assert arg(c["gpu0_fp32_bench"], "--ckpt") == arg(c["gpu1_profile"], "--ckpt") == ck0
+assert arg(c["gpu0_fp32_bench"], "--amp-dtype") == ["fp32"] and arg(c["gpu1_profile"], "--amp-dtype") == ["fp16"]
+assert all(arg(c[n], "--draft-k") == ["1", "2", "3"] and arg(c[n], "--real") == ["40"] for n in c)
+assert d11["runs"] == {} and sorted(d11["inputs"]) == ["@gpu0"] and d11["probe"] == {}
+assert sorted(d11["bench"]) == ["gpu0_fp32"] and "graph k=3 v8192" in d11["bench"]["gpu0_fp32"]["real:all"]
+assert all(r["same"] == r["n"] for r in d11["bench"]["gpu0_fp32"]["real:all"].values())
+assert sorted(d11["profile"]) == ["gpu1"] and list(d11["profile"]["gpu1"]["trunk"][PARTS[0]]) == ["T=1", "T=2", "T=3", "T=4"]
+assert "gpu0: bench only, " in txt and "gpu1: bench only, " in txt and "gpu0_fp32 fp32 graph decode" in txt, txt
+assert "decoder A/B" not in txt and "@gpu0 |   4.0467" in txt, txt  # no fp16 bench: no A/B; the input's row
+assert "gpu1 [profile]" in txt and "verify - AR step = trunk T=4 - T=1" in txt and "attention vs fp64" in txt, txt
+assert "baddbmm + softmax + bmm, float32 scores" in txt, txt
 
 print("\nDRY RUN OK")
