@@ -177,7 +177,7 @@ def test_profile_step_times_every_piece(dev, trained, capsys):
     p = profile_step(model, 20, [1, 2], draft_ids("half", trained).to(dev), 1.3,
                      torch.float16 if dev == "cuda" else None, prompts, 9 + 20 + 2 * 2 + 1, reps=2, inner=2)
     assert set(p["step"]) == {"AR step", "begin", "window(1)", "draft(1)", "window(2)", "draft(2)", "verify",
-                              "step (one graph)", "sum of pieces"}
+                              "step (one graph)", "sum of pieces", *(["AR step (cold)"] if dev == "cuda" else [])}
     assert set(p["step"]["window(2)"]) == {"k=2"} and set(p["step"]["verify"]) == {"k=1", "k=2"}
     assert list(p["trunk"]) == PARTS and all(set(d) == {"T=1", "T=2", "T=3"} for d in p["trunk"].values())
     copies = p["trunk"]["q cast + GQA layout, y copy"]
@@ -194,3 +194,4 @@ def test_profile_step_times_every_piece(dev, trained, capsys):
     out = capsys.readouterr().out
     assert "k=1: step - AR step" in out and "k=2: step - AR step" in out and "q cast + GQA layout" in out
     assert "end to end, 2 prompts" in out and "k=2: loop step =" in out
+    assert ("AR step (cold)" in out) == (dev == "cuda")  # CUDA: timed first, then ~1 s of warm-up

@@ -88,11 +88,13 @@ def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | 
     T = 1..3 tokens. Each piece is timed alone: on CUDA `inner` calls captured in one CUDA graph and replayed `reps`
     times between CUDA events (the GPU never waits for the host); on CPU eagerly (a smoke check only). The
     decoder's n / o / s are reset after every call, so every call sees the same state; the reset is subtracted.
+    On CUDA the AR step, timed first, is timed once more after ~1 s of AR steps: "AR step (cold)" is the first
+    timing (the GPU may still be at idle clocks), every other number comes after the warm-up.
     Then end to end over `prompts` (the first one sets the state above): the eager prefill and the step loop apart."""
     prompt = prompts[0]
     dev = prompt.device
 
-    def us(fn) -> float:
+    def us(fn, reps: int = reps) -> float:
         if dev.type != "cuda":
             fn()
             t = time.perf_counter()
@@ -127,8 +129,13 @@ def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | 
             dec._prefill(prompt)
             saved = [(t, t.clone()) for t in (dec.n, dec.o, dec.s)]
             reset = lambda saved=saved: [t.copy_(v) for t, v in saved]  # noqa: E731
-            reset_us[col] = us(reset)
             fns = dec._segments()["ar" if col == "AR" else "step"]
+            if col == "AR" and dev.type == "cuda":  # the first timing: then ~1 s of AR steps before all the others
+                run = lambda fs=fns, reset=reset: ([f() for f in fs], reset())  # noqa: E731
+                cold = us(run) - us(reset)
+                step["AR step (cold)"] = {"AR": cold}
+                us(run, max(reps, round(1e6 / (max(cold, 1.0) * inner))))
+            reset_us[col] = us(reset)
             names = ["AR step"] if col == "AR" else \
                 ["begin", *[f"{p}({j})" for j in range(1, dec.D + 1) for p in ("window", "draft")], "verify"]
             pieces = dict(zip(names, ([f] for f in fns)))
@@ -228,8 +235,8 @@ def print_profile(p: dict, ks: list[int]) -> None:
     f = lambda v: f"{v:8.1f}" if v is not None else f"{'-':>8}"  # noqa: E731
     print(f"\n[profile] {p['dtype']} {p['timer']}: us per call, each piece timed alone ({p['inner']} calls per graph x "
           f"{p['reps']} replays), n / o / s reset after each call ({p['reset_us']['AR']:.1f} us, subtracted) | "
-          f"static KV {p['S']} slots")
-    order = ["AR step", "begin", *[f"{w}({j})" for j in range(1, max(ks, default=0) + 1) for w in ("window", "draft")],
+          f"static KV {p['S']} slots" + (" | AR step (cold): timed first, before ~1 s of warm-up" if "AR step (cold)" in st else ""))
+    order = ["AR step", "AR step (cold)", "begin", *[f"{w}({j})" for j in range(1, max(ks, default=0) + 1) for w in ("window", "draft")],
              "verify", "step (one graph)", "sum of pieces"]
     print(f"{'step piece':20} | " + " | ".join(f"{c:>8}" for c in cols))
     for name in [n for n in order if n in st]:
