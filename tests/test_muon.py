@@ -5,11 +5,12 @@ import sys
 
 import pytest
 import torch
+from torch.optim._muon import DEFAULT_A, DEFAULT_B, DEFAULT_C, EPS, _zeropower_via_newtonschulz
 
 from kaen.utils.muon import Muon, newton_schulz, ns_dtype_for
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
-from test_mtp import V, _train, tiny  # noqa: E402
+from test_mtp import V, _train, needs_cuda, tiny  # noqa: E402
 from train_ar_baseline import load_optimizers, lr_lambda, make_optimizer, optimizer_step, save_checkpoint  # noqa: E402
 
 SHAPES = [(64, 32), (64, 32), (32, 32), (32, 128), (128, 32)]  # two of one shape share a batched Newton-Schulz
@@ -47,17 +48,70 @@ def test_muon_is_torch_muon_with_its_newton_schulz_dtype_chosen(monkeypatch):
         ref = moves(lambda ws: torch.optim.Muon(ws, adjust_lr_fn="match_rms_adamw", **kw), torch.float64)
     assert rel(ours, ref) < 1e-10 and rel(bf16, ref) > 1e-3
     assert rel(moves(lambda ws: Muon(ws, **kw)), ref) < 1e-4  # CPU default: fp32
+    assert rel(moves(lambda ws: Muon(ws, ns_dtype=torch.float16, **kw)), ref) < rel(bf16, ref) / 4  # opt-in fp16
     s = torch.linalg.svdvals(newton_schulz(torch.randn(3, 64, 200, dtype=torch.float64)))
     assert 0.6 < s.min() and s.max() < 1.2  # near-orthogonal, as torch's quintic leaves it
 
 
 def test_newton_schulz_runs_in_fp32_without_native_bf16(monkeypatch):
-    """T4 (sm_75) runs bf16 only emulated: fp32 there and on CPU, bf16 where the GPU has it natively."""
+    """T4 (sm_75) runs bf16 only emulated: fp32 there and on CPU, bf16 where the GPU has it natively; fp16 only when
+    train.muon_ns_dtype asks for it."""
     assert ns_dtype_for(torch.device("cpu")) == torch.float32
+    model = tiny(depth=0)
+    assert make_optimizer(model, TC)[1].ns_dtype == torch.float32
+    assert make_optimizer(model, {**TC, "muon_ns_dtype": "fp16"})[1].ns_dtype == torch.float16
+    with pytest.raises(AssertionError, match="muon_ns_dtype"):
+        make_optimizer(model, {**TC, "muon_ns_dtype": "half"})
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation=True: including_emulation)  # T4
     assert ns_dtype_for(torch.device("cuda", 0)) == torch.float32
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation=True: True)  # Ampere and newer
     assert ns_dtype_for(torch.device("cuda", 0)) == torch.bfloat16
+
+
+def matrices(kind: str, rows: int, cols: int, gen: torch.Generator, n: int = 3) -> torch.Tensor:
+    """n fp64 matrices: Gaussian, ill-conditioned (singular values 1 .. 1e-6, log-spaced) or rank 1."""
+    rnd = lambda *s: torch.randn(n, *s, generator=gen, dtype=torch.float64)  # noqa: E731
+    if kind == "gauss":
+        return rnd(rows, cols)
+    if kind == "rank1":
+        return rnd(rows, 1) @ rnd(1, cols)
+    r = min(rows, cols)
+    u, v = torch.linalg.qr(rnd(rows, r))[0], torch.linalg.qr(rnd(cols, r))[0]
+    return u * torch.logspace(0, -6, r, dtype=torch.float64) @ v.mT
+
+
+# CPU: ~15 s (fp16 baddbmm has no fast CPU kernel), so slow; the fast suite's CPU check of fp16 is Muon's step above
+@pytest.mark.parametrize("dev", [pytest.param("cpu", marks=pytest.mark.slow), pytest.param("cuda", marks=needs_cuda)])
+def test_fp16_newton_schulz_normalizes_in_fp32_and_beats_bf16(dev):
+    """fp16 Newton-Schulz (train.muon_ns_dtype fp16: a T4's tensor cores) on fp32 momentum, entries scaled 1e-5 ..
+    1e4: finite, and at least 4x closer to fp64 than torch.optim.Muon's bf16 (measured ~8x) on v2-B's shapes, wide
+    and tall: qkv 512x256, out 256x256, gate / up 704x256, down 256x704 (and 688 = 256 x 8/3 unrounded), for Gaussian,
+    ill-conditioned and rank-1 matrices (Newton-Schulz grows rounding noise in the null space: rank 1 is the worst).
+    Error: max over the matrices of |o - o_fp64|_F / |o_fp64|_F. Normalizing after the fp16 cast instead fails:
+    |G|_F overflows at 1e4 (the update comes out 0), and 1e-5 entries of an ill-conditioned G are fp16 subnormals.
+    CPU: the two 688 shapes, one matrix each (its fp16 / bf16 baddbmm is ~200x slower than fp32's)."""
+    gen = torch.Generator().manual_seed(0)
+    shapes = [(256, 688), (688, 256)] + [(256, 704), (704, 256), (512, 256), (256, 256)] * (dev == "cuda")
+    err = lambda o, ref: ((o.double() - ref).flatten(1).norm(dim=1) / ref.flatten(1).norm(dim=1)).max().item()  # noqa: E731
+    torch_bf16 = lambda g: torch.stack([_zeropower_via_newtonschulz(m, (DEFAULT_A, DEFAULT_B, DEFAULT_C), 5, EPS)
+                                        for m in g])  # noqa: E731
+    bound = {"gauss": 3e-3, "ill": 3e-2, "rank1": 0.3}  # measured 1.4e-3 / 1.2e-2 / 0.15 (bf16: 1.2e-2 / 9.5e-2 / 1.2)
+    for kind in bound:
+        for shape in shapes:
+            g64 = matrices(kind, *shape, gen, n=3 if dev == "cuda" else 1).to(dev)
+            ref = newton_schulz(g64)
+            ebf = err(torch_bf16(g64.float()), ref)  # bf16 has fp32's exponent range: the scale doesn't change it
+            for scale in (1e-5, 1.0, 1e4):
+                g = (g64 * scale).float()  # Muon's momentum: fp32
+                o = newton_schulz(g, dtype=torch.float16)
+                assert o.dtype == torch.float16 and o.shape == g.shape and torch.isfinite(o).all(), (kind, shape, scale)
+                e16 = err(o, ref)
+                assert e16 < bound[kind] and e16 < ebf / 4, (kind, shape, scale, e16, ebf)
+                assert err(newton_schulz(g), ref) < 1e-3  # fp32, as before
+                if (kind, scale) in (("gauss", 1e4), ("ill", 1e-5)):
+                    g16 = g.half()  # the other order: normalized in fp16, after the cast
+                    naive = err(newton_schulz(g16 / g16.norm(dim=(-2, -1), keepdim=True).clamp(min=EPS)), ref)
+                    assert naive > 0.5, (kind, shape, scale, naive)
 
 
 def test_make_optimizer_puts_only_the_block_matrices_on_muon():
@@ -146,7 +200,8 @@ def test_trainer_trains_and_resumes_with_muon(tmp_path):
     assert "[optim] AdamW fused=False | trunk wd 0.1: 1 tensors" in log
     assert "[optim] Muon lr 1.50e-03 x 0.2 sqrt(max(rows, cols)), Newton-Schulz in float32 | trunk wd 0.1: 10 tensors" in log
     assert ck["step"] == 4 and ck["muon"]["scheduler"]["last_epoch"] == 4 and len(ck["muon"]["optimizer"]["state"]) == 10
-    ck2, _, log2 = _train(tmp_path, "muon", 1, 4, *muon, "--resume", "--set", "train.max_steps=6")
+    ck2, _, log2 = _train(tmp_path, "muon", 1, 4, *muon, "--resume", "--set", "train.max_steps=6", "train.muon_ns_dtype=fp16")
     assert "at step 4" in log2 and ck2["step"] == 6 and ck2["muon"]["scheduler"]["last_epoch"] == 6
+    assert "Newton-Schulz in float16" in log2  # the dtype is not state: a resume may change it
     err = _train(tmp_path, "muon", 1, 4, "model.mtp_depth=0", "--resume", "--set", "train.max_steps=8", ok=False)
     assert "trained with another train.optimizer" in err, err

@@ -88,8 +88,8 @@ class BlockData:
 
 def make_optimizer(model: torch.nn.Module, tc: dict) -> list[torch.optim.Optimizer]:
     """[AdamW] with weight decay on matrices only; train.optimizer muon: [AdamW, Muon], the 2D weights of the blocks
-    (layers.*, mtp.*) on Muon at train.muon_lr (default train.lr), tok_emb (= the tied lm_head) and the norms still
-    on AdamW. Params under `mtp.` (MTP heads) get their own groups, marked "mtp" with their weight decay kept in
+    (layers.*, mtp.*) on Muon at train.muon_lr (default train.lr), Newton-Schulz in train.muon_ns_dtype (fp16 / bf16
+    / fp32; default ns_dtype_for), tok_emb (= the tied lm_head) and the norms still on AdamW. Params under `mtp.` (MTP heads) get their own groups, marked "mtp" with their weight decay kept in
     "wd0", so AR-then-MTP can hold them still (set_mtp_phase)."""
     assert tc.get("optimizer", "adamw") in ("adamw", "muon")
     muon = tc.get("optimizer", "adamw") == "muon"
@@ -107,7 +107,10 @@ def make_optimizer(model: torch.nn.Module, tc: dict) -> list[torch.optim.Optimiz
     fused = bool(tc.get("fused_adamw", True)) and all(p.is_cuda and p.is_floating_point() for p in params)
     opts = [torch.optim.AdamW(groups(False), lr=tc["lr"], betas=tuple(tc["betas"]), fused=fused)]
     if groups(True):
-        opts.append(Muon(groups(True), lr=float(tc.get("muon_lr") or tc["lr"])))
+        ns = tc.get("muon_ns_dtype") or None
+        assert ns in (None, "fp16", "bf16", "fp32"), f"train.muon_ns_dtype must be fp16, bf16, fp32 or null, got {ns!r}"
+        ns = ns and {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[ns]
+        opts.append(Muon(groups(True), lr=float(tc.get("muon_lr") or tc["lr"]), ns_dtype=ns))
     return opts
 
 

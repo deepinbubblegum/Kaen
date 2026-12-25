@@ -3,8 +3,10 @@ embedding (= the tied lm_head) and the norms on AdamW (make_optimizer).
 
 torch.optim.Muon's update with adjust_lr_fn="match_rms_adamw" (Moonshot: lr x 0.2 sqrt(max(rows, cols)), so AdamW's
 lr and weight decay carry over), with two changes:
-- Newton-Schulz in bf16 only where the GPU runs it natively; else fp32. torch.optim.Muon always casts to bf16, which
-  a T4 (sm_75) only emulates.
+- Newton-Schulz in bf16 only where the GPU runs it natively; else fp32 (ns_dtype_for), or fp16 when asked
+  (train.muon_ns_dtype: a T4's tensor cores run fp16, not fp32 or bf16). torch.optim.Muon always casts to bf16, which
+  a T4 (sm_75) only emulates. The normalization runs in fp32 before the cast, whatever the iterations' dtype: a raw
+  gradient's scale (|G|_F^2) overflows or underflows fp16, while the normalized matrix (|X|_F = 1) fits it.
 - Newton-Schulz batched over the matrices of one shape: one chain of baddbmm per shape, not per matrix. torch's
   Muon has no foreach path, and at 22M params the 80 small matrices make the step launch-bound.
 """
@@ -16,12 +18,13 @@ import torch
 from torch.optim._muon import DEFAULT_A, DEFAULT_B, DEFAULT_C, EPS  # torch's (Keller Jordan's) quintic
 
 
-def newton_schulz(g: torch.Tensor, steps: int = 5) -> torch.Tensor:
-    """torch.optim.Muon's orthogonalization of each matrix of g [n, rows, cols], in g's dtype: about U V^T of its
-    SVD (singular values land near 1, not exactly on it)."""
+def newton_schulz(g: torch.Tensor, steps: int = 5, dtype: torch.dtype | None = None) -> torch.Tensor:
+    """torch.optim.Muon's orthogonalization of each matrix of g [n, rows, cols]: about U V^T of its SVD (singular
+    values land near 1, not exactly on it). g / |g|_F in fp32 (fp64 stays fp64), then the iterations and the result
+    in dtype (default g's)."""
     tall = g.size(-2) > g.size(-1)
-    x = g.mT if tall else g
-    x = x / x.norm(dim=(-2, -1), keepdim=True).clamp(min=EPS)  # spectral norm <= 1
+    x = (g.mT if tall else g).to(torch.promote_types(g.dtype, torch.float32))
+    x = (x / x.norm(dim=(-2, -1), keepdim=True).clamp(min=EPS)).to(dtype or g.dtype)  # spectral norm <= 1
     for _ in range(steps):
         a = x @ x.mT
         x = torch.baddbmm(x, torch.baddbmm(a, a, a, beta=DEFAULT_B, alpha=DEFAULT_C), x, beta=DEFAULT_A)
@@ -29,7 +32,7 @@ def newton_schulz(g: torch.Tensor, steps: int = 5) -> torch.Tensor:
 
 
 def ns_dtype_for(device: torch.device) -> torch.dtype:
-    """bf16 where the GPU runs it natively (Ampere and newer), else fp32 (CPU, T4)."""
+    """The default: bf16 where the GPU runs it natively (Ampere and newer), else fp32 (CPU, T4). fp16 is opt-in."""
     native = device.type == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False)
     return torch.bfloat16 if native else torch.float32
 
@@ -63,5 +66,5 @@ class Muon(torch.optim.Optimizer):
                 by_shape.setdefault(p.shape, []).append((p, u))
             for shape, pu in by_shape.items():
                 pp, uu = zip(*pu)
-                o = newton_schulz(torch.stack(uu).to(self.ns_dtype), group["ns_steps"]).to(pp[0].dtype)
+                o = newton_schulz(torch.stack(uu), group["ns_steps"], self.ns_dtype).to(pp[0].dtype)
                 torch._foreach_add_(list(pp), list(o.unbind()), alpha=-lr * 0.2 * math.sqrt(max(shape)))

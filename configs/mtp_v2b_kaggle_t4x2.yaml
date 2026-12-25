@@ -46,6 +46,7 @@ train:
   fused_adamw: true             # used only when every param is a CUDA float tensor
   optimizer: adamw              # adamw | muon: the 2D weights of the blocks on Muon (kaen/utils/muon.py), the rest on AdamW
   muon_lr: null                 # Muon's lr (x 0.2 sqrt(max(rows, cols))); null = lr, as Moonshot's AdamW-matched scale allows
+  muon_ns_dtype: null           # Newton-Schulz dtype: fp16 | bf16 | fp32; null = bf16 where native, else fp32 (T4: fp32)
   mtp_start_frac: 0.0           # AR-then-MTP: AR-only for the first fraction of steps (0.7 lost to D=2 f0.5)
   init_from: ""                 # a checkpoint whose weights start this run (an AR one: MTP modules start fresh)
   freeze_trunk: false           # with init_from: train only the MTP modules (trunk without grad, no main CE)
