@@ -531,7 +531,7 @@ gap = d12["runs"]["gpu1"]["eval"]["val/loss"] - d12["base"][1]
 assert f"| {gap:+.4f} |" in txt and "| 1.03  |" in txt, txt  # the Muon lane's gap and s/step ratio vs the AdamW lane
 assert "gpu1 - AR by step: 500 -0.0300 | 1000 " in txt, txt
 assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
-print("\n================ DEV 2lane, the Settings defaults (round 13: D=3 heads on @gpu0 AdamW | @gpu1 Muon trunks) ================")
+print("\n================ DEV 2lane, round 13 (D=3 heads on @gpu0 AdamW | @gpu1 Muon trunks) ================")
 IN13 = f"{OUT}/input13/round12-output"  # round 12's output as a Private Dataset: both lanes AR at step 4500
 for lane, loss in (("gpu0", 4.0363), ("gpu1", 3.9175)):
     os.makedirs(f"{IN13}/checkpoints/DEV/{lane}")
@@ -543,7 +543,10 @@ json.dump({"runs": {}}, open(f"{IN13}/results_DEV.json", "w"))
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    d13 = phase("DEV", f'DEV_FROM = "{OUT}/input13"')  # Settings as they are, the input attached
+    d13 = phase("DEV", f'DEV_FROM = "{OUT}/input13"\nDEV_N = 2600\nDEV_FROM_STEP = 4500\nHEADS = ["model.mtp_depth=3", '
+                       '"model.mtp_ce_frac=1.0", "model.mtp_vocab=8192", "train.freeze_trunk=true", "train.warmup_steps=50", '
+                       '"train.eval_every=500", "train.lr=3e-3"]\nDEV_GPU0_ARGS = HEADS + ["train.init_from=@gpu0"]\n'
+                       'DEV_GPU1_ARGS = HEADS + ["train.init_from=@gpu1"]\nDEV_FP32 = ["gpu0"]\nDEV_PROFILE = ["gpu1"]')
 print(buf.getvalue())
 c, txt = dict(CMDS), buf.getvalue()
 assert LANES[-2:] == [{"0": ["gpu0", "gpu0_bench", "gpu0_fp32_bench"], "1": ["gpu1", "gpu1_bench", "gpu1_profile"]}, {}], LANES[-2:]
@@ -567,5 +570,34 @@ assert sorted(d13["bench"]) == ["gpu0", "gpu0_fp32", "gpu1"] and sorted(d13["pro
 assert all(r["same"] == r["n"] for r in d13["bench"]["gpu0_fp32"]["real:all"].values())
 assert "graph k=3 v8192" in d13["bench"]["gpu0"]["real:all"] and "graph k=3 v8192" in d13["bench"]["gpu1"]["real:all"]
 assert "(new head)" in txt and "decoder A/B" not in txt and "k=3: step - AR step" in txt, txt
+assert "@gpu0 |   4.0363 | -       |  4500 |     900 |" in txt and "training 0 s" not in txt, txt  # the input's steps / time
+assert "gpu0 - AR" not in txt and " - AR by step" not in txt, txt  # no AR lane: no gap line
+print("\n================ DEV 2lane, the Settings defaults (round 14: AdamW 5000 | Muon fp16 NS 4500, seed 1338) ================")
+CMDS.clear()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    d14 = phase("DEV")  # no input: nothing reads @lanes
+print(buf.getvalue())
+c, txt = dict(CMDS), buf.getvalue()
+assert LANES[-2:] == [{"0": ["gpu0"], "1": ["gpu1"]}, {}], LANES[-2:]  # both train side by side, no bench (AR lanes)
+assert sorted(c) == ["gpu0", "gpu1"] and all(d14["status"].values()), (sorted(c), d14["status"])
+for n, steps in (("gpu0", 5000), ("gpu1", 4500)):  # one seed: the same init and batches; each lane its own length
+    assert last(c[n], "train.seed") == "train.seed=1338" and last(c[n], "model.mtp_depth") == "model.mtp_depth=0", c[n]
+    assert last(c[n], "train.max_steps") == f"train.max_steps={steps}" and last(c[n], "train.eval_every") == "train.eval_every=500"
+    assert "train.schedule=wsd" in c[n] and last(c[n], "train.decay_frac") == "train.decay_frac=0.2", c[n]
+    assert sorted(map(int, d14["runs"][n]["evals"])) == list(range(500, steps + 1, 500)) and d14["runs"][n]["steps"] == steps
+    assert d14["runs"][n]["eval"]["step"] == steps, d14["runs"][n]["eval"]  # its full val at its own last step
+assert last(c["gpu1"], "train.optimizer") == "train.optimizer=muon" and last(c["gpu1"], "train.muon_ns_dtype") == "train.muon_ns_dtype=fp16"
+assert not any(x.startswith(("train.optimizer=", "train.muon_ns_dtype=")) for x in c["gpu0"]), c["gpu0"]  # AdamW
+r0, r1 = d14["runs"]["gpu0"], d14["runs"]["gpu1"]
+assert d14["base"] == [r0["s_step"], r0["eval"]["val/loss"]] and d14["inputs"] == {} and d14["bench"] == {}
+assert "v2-B 4500 / 5000 steps | full val at each run's last step" in txt, txt
+for n, r in (("gpu0", r0), ("gpu1", r1)):  # the table: real steps and the training time to them, per lane
+    gap = "-      " if n == "gpu0" else f"{r['eval']['val/loss'] - r0['eval']['val/loss']:+.4f}"
+    assert f"{n}  | {r['eval']['val/loss']:8.4f} | {gap} | {r['steps']:5} | {r['eval']['train_time']:7.0f} |" in txt, (n, txt)
+gaps = " | ".join(f"{s} {r1['evals'][str(s)]['val/loss'] - r0['evals'][str(s)]['val/loss']:+.4f}" for s in range(500, 3501, 500))
+assert f"gpu1 - AR by step: {gaps} (to 3500: past it one lane decays" in txt, txt  # 500..3500 only: both at the peak LR
+assert "| 4000 " not in txt.split("gpu1 - AR by step: ")[1].split("\n")[0], txt
+assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
 
 print("\nDRY RUN OK")
