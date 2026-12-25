@@ -233,8 +233,6 @@ def main():
         model.set_shortlist(top.to(device))
         print(f"[mtp] shortlist top {K}: {counts[top].sum() / counts.sum():.1%} of train tokens | "
               + ("MTP head CE on it" if mc.get("mtp_vocab") else "eval only (val/mtp*_sl_*)"))
-    if depth and mc.get("mtp_kl_alpha"):
-        print(f"[mtp] head loss = {1 - mc['mtp_kl_alpha']:g} CE + {mc['mtp_kl_alpha']:g} KL(main || head), teacher detached")
     opt = make_optimizer(model, tc)
     print(f"[optim] AdamW fused={opt.defaults['fused']} | "
           + " | ".join(f"{'mtp' if g['mtp'] else 'trunk'} wd {g['wd0']}: {len(g['params'])} tensors" for g in opt.param_groups))

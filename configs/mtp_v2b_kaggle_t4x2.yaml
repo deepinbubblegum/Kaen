@@ -20,7 +20,6 @@ model:
   mtp_ce_frac: 0.5              # training: CE on a random fraction of each MTP head's positions (main: always all)
   mtp_vocab: 0                  # > 0: MTP head CE over the top-K train.bin tokens only (the decode draft
                                 #   shortlist), targets outside it skipped; 0 = full vocabulary
-  mtp_kl_alpha: 0.0             # MTP head loss = (1 - a) CE + a KL(main || head), the main head detached
 
 data:
   train_bin: data/train.bin

@@ -224,17 +224,21 @@ b = cmds["gpu1_bench"]
 assert b[b.index("--engine") + 1:b.index("--draft-k")] == ["graph"] and arg(b, "--draft-vocab") == ["8192"]
 assert arg(b, "--real") == ["12"] and arg(b, "--repeats") == ["1"] and "--stop" not in b
 assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
-print("\n================ DEV 2lane, two MTP ideas against the pasted AR ================")
+print("\n================ DEV 2lane, the Settings defaults (round 4: AR + D=2 top-8192 head CE) ================")
 CMDS.clear()
-d2 = phase("DEV")  # the Settings defaults: round 2, two MTP ideas against the pasted AR
-assert d2["base"] == [0.228, 4.6849] and sorted(d2["bench"]) == ["gpu0", "gpu1"], d2
-c0, c1 = dict(CMDS)["gpu0"], dict(CMDS)["gpu1"]  # round 3 defaults
-assert {"model.mtp_depth=1", "model.mtp_ce_frac=1.0", "model.mtp_vocab=8192"} <= set(c0) and "model.mtp_kl_alpha=0.5" not in c0
-assert {"model.mtp_depth=1", "model.mtp_kl_alpha=0.5"} <= set(c1) and "model.mtp_vocab=8192" not in c1
-print("\n================ DEV 2lane, a run with its own shortlist K ================")
-CMDS.clear()
-d4 = phase("DEV", 'DEV_GPU0_ARGS = ["model.mtp_depth=1", "model.mtp_vocab=4096", "train.eval_vocab=4096"]')
+d2 = phase("DEV")
+assert d2["base"] == [0.119, d2["runs"]["gpu0"]["eval"]["val/loss"]] and sorted(d2["bench"]) == ["gpu1"], d2
 c = dict(CMDS)
+assert "model.mtp_depth=0" in c["gpu0"] and "gpu0_bench" not in c
+assert {"model.mtp_depth=2", "model.mtp_ce_frac=1.0", "model.mtp_vocab=8192"} <= set(c["gpu1"]), c["gpu1"]
+assert arg(c["gpu1_bench"], "--draft-vocab") == ["8192"] and arg(c["gpu1_bench"], "--draft-k") == ["1", "2"]
+assert sorted(d2["bench"]["gpu1"]["real:all"]) == ["graph AR", "graph k=1 v8192", "graph k=2 v8192"]
+print("\n================ DEV 2lane, two MTP runs against a pasted AR; one with its own shortlist K ================")
+CMDS.clear()
+d4 = phase("DEV", 'DEV_GPU0_ARGS = ["model.mtp_depth=1", "model.mtp_vocab=4096", "train.eval_vocab=4096"]\n'
+                  'DEV_AR = (0.228, 4.6849)')
+c = dict(CMDS)
+assert d4["base"] == [0.228, 4.6849] and sorted(d4["bench"]) == ["gpu0", "gpu1"], d4
 assert arg(c["gpu0_bench"], "--draft-vocab") == ["4096"] and arg(c["gpu1_bench"], "--draft-vocab") == ["8192"]
 assert sorted(d4["bench"]["gpu0"]["real:all"]) == ["graph AR", "graph k=1 v4096", "graph k=2 v4096"], d4["bench"]["gpu0"]
 print("\n================ DEV ddp ================")
