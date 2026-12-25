@@ -42,6 +42,8 @@ train:
   compile_mode: default         # or reduce-overhead (CUDA graphs)
   fused_adamw: true             # used only when every param is a CUDA float tensor
   mtp_start_frac: 0.0           # AR-then-MTP: AR-only for the first fraction of steps (0.7 lost to D=2 f0.5)
+  init_from: ""                 # a checkpoint whose weights start this run (an AR one: MTP modules start fresh)
+  freeze_trunk: false           # with init_from: train only the MTP modules (trunk without grad, no main CE)
   log_every: 50
   eval_every: 500               # as mtp_mini_1500 / ar_mini_1500, so step 1500 sees the same val batches
   eval_steps: []                # extra eval steps, e.g. [1780, 2090]

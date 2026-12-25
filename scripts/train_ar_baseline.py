@@ -221,9 +221,24 @@ def main():
     model = MTPLM(**mc).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     depth = mc.get("mtp_depth", 0)
+    ckpt_path = os.path.join(tc["out_dir"], "ckpt.pt")
+    init = tc.get("init_from") or ""
+    if tc.get("freeze_trunk"):  # AR-then-MTP from a trained AR model: its trunk stays as it is, the MTP heads learn
+        assert init and depth and not tc.get("mtp_start_frac"), \
+            "train.freeze_trunk needs train.init_from, model.mtp_depth > 0 and no train.mtp_start_frac"
+        model.freeze_trunk()
+    if init and not (args.resume and os.path.exists(ckpt_path)):  # resume: its checkpoint holds every weight
+        missing, unexpected = model.load_state_dict(
+            strip_prefix(torch.load(init, map_location=device, weights_only=False)["model"]), strict=False)
+        assert not unexpected and all(k.startswith("mtp.") for k in missing), \
+            f"train.init_from {init}: not this model's trunk (missing {missing[:3]}, unexpected {unexpected[:3]})"
+        print(f"[init] {init}: every trunk weight loaded" + (", MTP modules fresh" if missing else ""))
     kind = f"AR + MTP depth {depth}" if depth else "AR baseline"
     amp_desc = {None: "fp32", torch.bfloat16: "bf16", torch.float16: "fp16 + GradScaler"}[amp_dtype]
-    print(f"[model] {kind} {n_params / 1e6:.2f}M params | device={device} x {world} rank(s) | amp={amp_desc}")
+    train_n = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"[model] {kind} {n_params / 1e6:.2f}M params" + (f" ({train_n / 1e6:.2f}M trained: trunk frozen)"
+                                                              if train_n < n_params else "")
+          + f" | device={device} x {world} rank(s) | amp={amp_desc}")
     K = mc.get("mtp_vocab", 0) or tc.get("eval_vocab", 0)
     assert not (mc.get("mtp_vocab") and tc.get("eval_vocab")) or mc["mtp_vocab"] == tc["eval_vocab"], \
         "model.mtp_vocab and train.eval_vocab differ: the model holds one shortlist (set them equal, or one to 0)"
@@ -242,7 +257,6 @@ def main():
     mtp_start = int(tc.get("mtp_start_frac", 0.0) * tc["max_steps"]) if depth else 0
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda(tc))
     os.makedirs(tc["out_dir"], exist_ok=True)
-    ckpt_path = os.path.join(tc["out_dir"], "ckpt.pt")
     step0, train_time = 0, 0.0  # train_time: training wall-clock so far, eval / saving excluded
     if args.resume and os.path.exists(ckpt_path):  # every rank reads it: each one steps its own optimizer copy
         ck = torch.load(ckpt_path, map_location=device, weights_only=False)

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import functools
 import sys
+from contextlib import nullcontext
 
 import torch
 import torch.nn as nn
@@ -94,16 +95,18 @@ class _LinearCrossEntropy(torch.autograd.Function):
     per call; log-softmax, the loss and the target's p - 1 are fp32, and dX / dW leave the matmul in fp32 (dW
     summed over chunks in fp32). Without autocast everything stays in x's dtype.
 
-    ignore: targets of -100 add no loss, no correct count and no gradient (the caller divides by the rest)."""
+    ignore: targets of -100 add no loss, no correct count and no gradient (the caller divides by the rest).
+    A weight that needs no gradient (a frozen lm_head) skips the dW matmul."""
 
     @staticmethod
     def forward(ctx, x, weight, target, chunk: int, ignore: bool = False):
         dev, N, V = x.device, len(target), weight.shape[0]
+        need_w = ctx.needs_input_grad[1]
         cd = torch.get_autocast_dtype(dev.type) if torch.is_autocast_enabled(dev.type) else x.dtype
         with torch.autocast(dev.type, enabled=False):  # dtypes below are explicit
             xs, ws = x.to(cd), weight.to(cd)
             grad_x = torch.empty(x.shape, dtype=torch.float32, device=dev)
-            grad_w = torch.zeros(weight.shape, dtype=torch.float32, device=dev)
+            grad_w = torch.zeros(weight.shape if need_w else 0, dtype=torch.float32, device=dev)
             buf = torch.empty(min(chunk, N), V, dtype=cd, device=dev)
             loss = torch.zeros((), dtype=torch.float32, device=dev)
             correct = torch.zeros((), dtype=torch.long, device=dev)
@@ -124,7 +127,8 @@ class _LinearCrossEntropy(torch.autograd.Function):
                 if ignore:
                     grad.masked_fill_(~valid[:, None], 0)
                 _mm_f32(grad, ws, grad_x[i : i + chunk])
-                _addmm_f32(grad_w, grad.T, xc)
+                if need_w:
+                    _addmm_f32(grad_w, grad.T, xc)
         ctx.save_for_backward(grad_x, grad_w)
         ctx.dtypes = x.dtype, weight.dtype
         ctx.mark_non_differentiable(correct)
@@ -134,7 +138,8 @@ class _LinearCrossEntropy(torch.autograd.Function):
     def backward(ctx, grad_loss, _grad_correct):
         grad_x, grad_w = ctx.saved_tensors
         x_dtype, w_dtype = ctx.dtypes
-        return (grad_x * grad_loss).to(x_dtype), (grad_w * grad_loss).to(w_dtype), None, None, None
+        grad_w = (grad_w * grad_loss).to(w_dtype) if ctx.needs_input_grad[1] else None
+        return (grad_x * grad_loss).to(x_dtype), grad_w, None, None, None
 
 
 @functools.cache
@@ -214,6 +219,7 @@ class MTPLM(nn.Module):
             raise RuntimeError("ce_backend='liger' needs Linux, CUDA and the liger-kernel package")
         self.ce_backend = ce_backend
         self.mtp_active = True  # False: train / eval the main head only (AR phase of AR-then-MTP)
+        self.trunk_frozen = False  # freeze_trunk(): train the MTP modules only
         # training only: each MTP head's CE uses a random mtp_ce_frac of its positions (the MTP blocks still run
         # on all of them); the main head and eval always use every position
         assert 0.0 < mtp_ce_frac <= 1.0
@@ -231,6 +237,15 @@ class MTPLM(nn.Module):
         """Main-model hidden h^0 (before the final norm) for ids at positions start.."""
         ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
         return causal_step(self.layers, self.tok_emb(ids), start, cache, ckpt)
+
+    def freeze_trunk(self) -> None:
+        """Train only the MTP modules on a trained trunk (AR-then-MTP from an AR checkpoint). Every other parameter
+        (tok_emb = the tied lm_head, layers, norm) stops requiring grad; training then runs the trunk without grad
+        and skips the main CE (it cannot change). Eval still reports every head."""
+        assert len(self.mtp), "freeze_trunk needs MTP modules (mtp_depth > 0)"
+        for name, p in self.named_parameters():  # tied lm_head.weight is tok_emb.weight: listed once, frozen
+            p.requires_grad_(name.startswith("mtp."))
+        self.trunk_frozen = True
 
     def mtp_hiddens(self, h0: torch.Tensor, ids: torch.Tensor) -> list[torch.Tensor]:
         """Chain the MTP modules over whole sequences from position 0: h^k_i uses h^{k-1}_i and token
@@ -286,21 +301,26 @@ class MTPLM(nn.Module):
         return loss / n, correct / n
 
     def forward(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """ids [B, T + 1] -> (L_main + mtp_lambda * mean_k L_k, main next-token accuracy)."""
+        """ids [B, T + 1] -> (L_main + mtp_lambda * mean_k L_k, main next-token accuracy). Training with the trunk
+        frozen: (mean_k L_k, MTP head 1 accuracy), the trunk run without grad and no main CE."""
         T = ids.shape[1] - 1
-        h0 = self.trunk(ids[:, :-1])
-        heads = [(h0, self.norm)]
+        frozen = self.trunk_frozen and self.training
+        with torch.no_grad() if frozen else nullcontext():  # frozen: h0 carries no graph into the trunk
+            h0 = self.trunk(ids[:, :-1])
+        heads = [] if frozen else [(0, h0, self.norm)]
         for k, (m, h) in enumerate(zip(self.mtp, self.mtp_hiddens(h0, ids) if self.mtp_active else []), 1):
-            heads.append((h[:, : T - k], m.out_norm))  # position i predicts t_{i+k+1}
+            heads.append((k, h[:, : T - k], m.out_norm))  # position i predicts t_{i+k+1}
         losses, self.last = [], {}
         assert not (self.training and self.mtp_vocab and self.vocab_ids is None), "mtp_vocab: call set_shortlist()"
-        for k, (h, norm) in enumerate(heads):
+        for k, h, norm in heads:
             name, frac = ("main", 1.0) if k == 0 else (f"mtp{k}", self.mtp_ce_frac if self.training else 1.0)
             loss, acc = self.head_loss(h, norm, ids[:, k + 1 :], frac, bool(k and self.training and self.mtp_vocab))
             self.last[name] = (loss.detach(), acc.detach())
             if k and not self.training and self.vocab_ids is not None:  # eval: the head as a shortlist drafter
                 self.last[f"{name}_sl"] = self.head_loss(h, norm, ids[:, k + 1 :], shortlist=True)
             losses.append(loss)
+        if frozen:
+            return torch.stack(losses).mean(), self.last["mtp1"][1]
         total = losses[0] + self.mtp_lambda * torch.stack(losses[1:]).mean() if len(losses) > 1 else losses[0]
         return total, self.last["main"][1]
 

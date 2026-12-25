@@ -492,6 +492,58 @@ def test_ar_then_mtp_freezes_mtp_params_until_switch(fused):
         assert not torch.equal(p, mtp0[n]), n
 
 
+@pytest.mark.parametrize("dev", ["cpu", pytest.param("cuda", marks=needs_cuda)])
+def test_frozen_trunk_trains_only_the_mtp_heads(dev, monkeypatch):
+    """AR-then-MTP from an AR checkpoint: after freeze_trunk, training steps leave tok_emb (= the tied lm_head), the
+    layers and the final norm bit-identical (the optimizer holds only MTP params; the trunk runs without grad), skip
+    the main CE and the shortlist CE's dW matmul, and eval still reports the main head exactly as the AR model."""
+    ar = tiny(depth=0).to(dev).eval()
+    model = tiny(depth=2, mtp_vocab=16).to(dev)
+    missing, unexpected = model.load_state_dict(ar.state_dict(), strict=False)
+    assert not unexpected and missing and all(k.startswith("mtp.") for k in missing)
+    model.set_shortlist(torch.arange(1, 17, device=dev))
+    model.freeze_trunk()
+    before = {n: p.detach().clone() for n, p in model.named_parameters()}
+    opt = make_optimizer(model, {"weight_decay": 0.1, "lr": 1e-2, "betas": [0.9, 0.95], "fused_adamw": dev == "cuda"})
+    assert {id(p) for g in opt.param_groups for p in g["params"]} == {id(p) for p in model.mtp.parameters()}
+    grad_on, dw, trunk = [], [], model.trunk
+    monkeypatch.setattr(model, "trunk", lambda *a: (grad_on.append(torch.is_grad_enabled()), trunk(*a))[1])
+    monkeypatch.setattr(mtp, "_addmm_f32", lambda *a: dw.append(1))  # the dW matmul of _LinearCrossEntropy
+    ids = torch.randint(1, V, (4, 33), generator=torch.Generator().manual_seed(8)).to(dev)
+    for _ in range(3):
+        opt.zero_grad(set_to_none=True)
+        loss, acc = model(ids)
+        loss.backward()
+        opt.step()
+    assert set(model.last) == {"mtp1", "mtp2"} and acc == model.last["mtp1"][1]  # no main CE
+    assert grad_on == [False] * 3 and not dw
+    for n, p in model.named_parameters():
+        assert (p.grad is not None) == n.startswith("mtp."), n
+        assert torch.equal(p, before[n]) != n.startswith("mtp."), n  # trunk unchanged, every MTP param moved
+    assert model.lm_head.weight is model.tok_emb.weight
+    model.eval()
+    val = torch.randint(1, V, (4, 33), generator=torch.Generator().manual_seed(9)).to(dev)
+    with torch.no_grad():
+        model(val)
+        ar(val)
+    assert torch.equal(model.last["main"][0], ar.last["main"][0]) and "mtp2_sl" in model.last
+
+
+def test_chunked_ce_with_a_frozen_weight_gives_the_same_input_gradient():
+    """_LinearCrossEntropy skips dW for a weight that needs no grad; dX is unchanged, bit for bit."""
+    g = torch.Generator().manual_seed(3)
+    x0, w, t = torch.randn(10, 8, generator=g), torch.randn(16, 8, generator=g), torch.randint(0, 16, (10,), generator=g)
+    t[3] = -100
+    grads = []
+    for frozen in (False, True):
+        x, wt = x0.clone().requires_grad_(), w.clone().requires_grad_(not frozen)
+        loss, _ = mtp._custom_loss_correct(x, wt, t, 4, True)
+        loss.backward()
+        grads.append(x.grad)
+        assert (wt.grad is None) == frozen
+    assert torch.equal(*grads)
+
+
 @pytest.mark.parametrize("depth", [1, 2])
 def test_every_param_gets_a_gradient(depth):
     model = tiny(depth)
@@ -814,6 +866,29 @@ def test_resume_continues_from_the_rolling_checkpoint(tmp_path):
     (tmp_path / "w").mkdir()
     torch.save(small, tmp_path / "w" / "ckpt.pt")
     assert "weights-only or has another model config" in _train(tmp_path, "w", 1, 4, "--resume", ok=False)
+
+
+@pytest.mark.slow  # trains in subprocesses (~30 s): pytest -m slow, or the Kaggle CPU notebook
+def test_trainer_trains_mtp_heads_on_a_frozen_ar_checkpoint(tmp_path):
+    """train.init_from (an AR checkpoint) + train.freeze_trunk: the run's checkpoint keeps every AR weight bit for
+    bit, adds MTP modules, its optimizer holds only them, and every eval reports the AR model's own val loss."""
+    g = torch.Generator().manual_seed(15)
+    for split in ("train", "val"):
+        torch.randint(1, 64, (4000,), generator=g).to(torch.int16).numpy().tofile(tmp_path / f"{split}.bin")
+    data = ["data.synthetic=false", f"data.train_bin={tmp_path / 'train.bin'}", f"data.val_bin={tmp_path / 'val.bin'}"]
+    ar, rec_ar, _ = _train(tmp_path, "ar", 1, 4, *data, "model.mtp_depth=0")
+    heads = ["model.mtp_depth=2", "model.mtp_vocab=16", "train.freeze_trunk=true"]
+    ck, rec, log = _train(tmp_path, "heads", 1, 4, *data, *heads, f"train.init_from={tmp_path / 'ar' / 'ckpt.pt'}")
+    assert "[init]" in log and "trunk frozen" in log and "MTP modules fresh" in log
+    assert all(torch.equal(ck["model"][k], v) for k, v in ar["model"].items())
+    assert {k.split(".")[1] for k in ck["model"].keys() - ar["model"].keys()} == {"0", "1"}  # mtp.0.*, mtp.1.*
+    assert all(g["mtp"] for g in ck["optimizer"]["param_groups"])
+    ar_val = [r["val/loss"] for r in rec_ar if "val/loss" in r][-1]
+    evs = [r for r in rec if "val/loss" in r]
+    assert [r["step"] for r in evs] == [2, 4] and all(r["val/loss"] == ar_val and "val/mtp2_sl_loss" in r for r in evs)
+    assert all("train/loss" in r for r in rec if "val/loss" not in r)
+    err = _train(tmp_path, "bad", 1, 4, *data, *heads, ok=False)
+    assert "train.freeze_trunk needs train.init_from" in err, err
 
 
 @pytest.mark.slow  # trains in subprocesses (~20 s): pytest -m slow, or the Kaggle CPU notebook

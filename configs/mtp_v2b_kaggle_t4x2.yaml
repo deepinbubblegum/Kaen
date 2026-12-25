@@ -45,6 +45,8 @@ train:
   compile_mode: default         # or reduce-overhead (CUDA graphs)
   fused_adamw: true             # used only when every param is a CUDA float tensor
   mtp_start_frac: 0.0           # AR-then-MTP: AR-only for the first fraction of steps (0.7 lost to D=2 f0.5)
+  init_from: ""                 # a checkpoint whose weights start this run (an AR one: MTP modules start fresh)
+  freeze_trunk: false           # with init_from: train only the MTP modules (trunk without grad, no main CE)
   log_every: 50
   eval_every: 1500              # full val (1,457 rows; sharded over the GPUs under DDP): 1500, 3000, 4500
   eval_steps: [3600]            # + the end of the constant-lr phase (WSD decays over steps 3601..4500)
