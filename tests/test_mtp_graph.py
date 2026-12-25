@@ -143,3 +143,25 @@ def test_cuda_graph_16bit_matches_autocast_eager(dtype, trained):
     out, st = StaticDecoder(model, N, speculative=True, repetition_penalty=1.3, dtype=dtype)(prompt)
     assert torch.equal(ar, ref) and torch.equal(out, ar)
     assert sum(st["accepted"]) / len(st["accepted"]) > 2
+
+
+@pytest.mark.parametrize("dev", ["cpu", pytest.param("cuda", marks=needs_cuda)])
+def test_profile_step_times_every_piece(dev, trained, capsys):
+    """bench_mtp_decode --profile-step: every step piece of every draft_k and every trunk part at T = 1..3 gets a
+    time (on CUDA each piece captured and replayed as its own graph). The GQA reshapes copy at T > 1; at T = 1 they
+    are views on CPU, while CUDA's SDPA output layout makes the one back to [1, T, C] copy there too."""
+    from bench_mtp_decode import print_profile, profile_step
+    model = copy.deepcopy(tiny(2, qk_norm=True)).to(dev).eval()
+    prompt = torch.randint(1, V, (1, 9), generator=torch.Generator().manual_seed(0)).to(dev)
+    p = profile_step(model, 20, [1, 2], draft_ids("half", trained).to(dev), 1.3,
+                     torch.float16 if dev == "cuda" else None, prompt, 9 + 20 + 2 * 2 + 1, reps=2, inner=2)
+    assert set(p["step"]) == {"AR step", "begin", "window(1)", "draft(1)", "window(2)", "draft(2)", "verify",
+                              "step (one graph)", "sum of pieces"}
+    assert set(p["step"]["window(2)"]) == {"k=2"} and set(p["step"]["verify"]) == {"k=1", "k=2"}
+    assert all(set(d) == {"T=1", "T=2", "T=3"} for d in p["trunk"].values()) and len(p["trunk"]) == 9
+    copies = p["trunk"]["GQA reshape copies"]
+    assert copies["T=2"] > 0 and copies["T=3"] > 0 and (dev == "cuda" or copies["T=1"] == 0)
+    assert all(torch.isfinite(torch.tensor(v)) for d in [*p["step"].values(), *p["trunk"].values()] for v in d.values())
+    print_profile(p, [1, 2])
+    out = capsys.readouterr().out
+    assert "k=1: step - AR step" in out and "k=2: step - AR step" in out and "GQA copies" in out

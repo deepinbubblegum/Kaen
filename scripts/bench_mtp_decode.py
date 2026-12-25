@@ -17,6 +17,13 @@ own AR (lossless column, speed-up), so the speed-up is never one engine's spec a
 
     python scripts/bench_mtp_decode.py --ckpt checkpoints/mtp_mini_1500/ckpt.pt --draft-k 1 2 3 [--amp-dtype fp16]
     python scripts/bench_mtp_decode.py --ckpt ... --engine eager graph --amp-dtype fp16 --draft-k 2 --draft-vocab 0 8192
+
+--profile-step (instead of the table): microseconds per piece of one StaticDecoder step (AR step; begin, window(j),
+draft(j), verify of each --draft-k) and of the trunk at T = 1..3 tokens split into its parts (matmuls, attention,
+the GQA reshape copies, RMSNorm, RoPE, the rest), each piece in its own CUDA graph; then where each k's extra time
+over the AR step goes. About a minute on a T4.
+
+    python scripts/bench_mtp_decode.py --ckpt ... --amp-dtype fp16 --draft-k 1 2 --draft-vocab 8192 --profile-step
 """
 from __future__ import annotations
 
@@ -29,10 +36,11 @@ import sys
 import time
 
 import torch
+import torch.nn.functional as F
 from tokenizers import Tokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from kaen.models.mtp import MTPLM, ar_greedy, speculative_greedy  # noqa: E402
+from kaen.models.mtp import MTPLM, _pick, ar_greedy, speculative_greedy  # noqa: E402
 from kaen.models.mtp_graph import StaticDecoder  # noqa: E402
 from kaen.utils.amp import AMP_DTYPES, autocast_dtype  # noqa: E402
 from kaen.utils.shortlist import frequency_shortlist, token_counts  # noqa: E402
@@ -65,6 +73,141 @@ def distinct4(ids: list[int]) -> float:
     return len(set(grams)) / max(len(grams), 1)
 
 
+@torch.no_grad()
+def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | None, pen: float,
+                 amp: torch.dtype | None, prompt: torch.Tensor, S: int, reps: int = 30, inner: int = 10) -> dict:
+    """--profile-step: microseconds per call of each piece of a StaticDecoder step and of the trunk's parts at
+    T = 1..3 tokens. Each piece is timed alone: on CUDA `inner` calls captured in one CUDA graph and replayed `reps`
+    times between CUDA events (the GPU never waits for the host); on CPU eagerly (a smoke check only). The
+    decoder's n / o / s are reset after every call, so every call sees the same state; the reset is subtracted."""
+    dev = prompt.device
+
+    def us(fn) -> float:
+        if dev.type != "cuda":
+            fn()
+            t = time.perf_counter()
+            for _ in range(reps * inner):
+                fn()
+            return (time.perf_counter() - t) * 1e6 / (reps * inner)
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):  # warm-up off the capture, as StaticDecoder._build
+            fn()
+        torch.cuda.current_stream().wait_stream(side)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            for _ in range(inner):
+                fn()
+        g.replay()
+        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        e0.record()
+        for _ in range(reps):
+            g.replay()
+        e1.record()
+        torch.cuda.synchronize()
+        return e0.elapsed_time(e1) * 1e3 / (reps * inner)
+
+    with torch.autocast(dev.type, enabled=False):  # StaticDecoder's precision is explicit
+        static = dict(repetition_penalty=pen, dtype=amp, cuda_graph=False, max_len=S)
+        decs = {"AR": StaticDecoder(model, N, **static)}
+        decs.update({f"k={k}": StaticDecoder(model, N, speculative=True, draft_k=k, draft_vocab=draft_ids, **static)
+                     for k in ks})
+        step, reset_us = {}, {}  # piece -> {decoder: us}
+        for col, dec in decs.items():
+            dec._prefill(prompt)
+            saved = [(t, t.clone()) for t in (dec.n, dec.o, dec.s)]
+            reset = lambda saved=saved: [t.copy_(v) for t, v in saved]  # noqa: E731
+            reset_us[col] = us(reset)
+            fns = dec._segments()["ar" if col == "AR" else "step"]
+            names = ["AR step"] if col == "AR" else \
+                ["begin", *[f"{p}({j})" for j in range(1, dec.D + 1) for p in ("window", "draft")], "verify"]
+            pieces = dict(zip(names, ([f] for f in fns)))
+            if col != "AR":
+                pieces["step (one graph)"] = fns
+            for name, fs in pieces.items():
+                step.setdefault(name, {})[col] = us(lambda fs=fs, reset=reset: ([f() for f in fs], reset())) - reset_us[col]
+            if col != "AR":
+                step.setdefault("sum of pieces", {})[col] = sum(step[n][col] for n in names)
+
+        # the trunk at T tokens (verify of draft_k = T - 1), and its parts on tensors laid out as _block makes them
+        ar, L = decs["AR"], model.layers
+        a0, cd, V = L[0].attn, ar.cd, ar.V
+        H, Hkv, Dh = a0.n_heads, a0.n_kv_heads, a0.head_dim
+        G, C, hid = H // Hkv, H * Dh, L[0].mlp.w_gate.out_features
+        qk = a0.q_norm is not None
+        gen = torch.Generator().manual_seed(0)
+        rnd = lambda *shape, dtype: torch.randn(*shape, generator=gen).to(dev, dtype)  # noqa: E731
+        rms_w = [(b.norm1.weight, b.norm2.weight, *((b.attn.q_norm.weight.to(cd), b.attn.k_norm.weight.to(cd)) if qk
+                                                     else ())) for b in L]
+        trunk = {}
+        for T in (1, 2, 3):
+            pos = ar.n + 1 + torch.arange(T, device=dev)
+            ids = torch.randint(1, V, (T,), generator=gen).to(dev)
+            x, xc, hc, h = rnd(1, T, C, dtype=ar.hdt), rnd(1, T, C, dtype=cd), rnd(1, T, hid, dtype=cd), rnd(1, T, C, dtype=ar.hdt)
+            q, k, _ = F.linear(xc, ar.lin_w[a0.qkv]).split([H * Dh, Hkv * Dh, Hkv * Dh], -1)
+            q, k = q.view(1, T, H, Dh).transpose(1, 2), k.view(1, T, Hkv, Dh).transpose(1, 2)
+            qn, kn = (a0.q_norm(q), a0.k_norm(k)) if qk else (q, k)
+            qc = a0.rope.rotate(qn, pos).to(cd)
+            qa, mask = qc.reshape(1, Hkv, G * T, Dh), ar._mask(pos)
+            y = F.scaled_dot_product_attention(qa, *ar.kv[0], attn_mask=mask.repeat(G, 1))
+            gqa = lambda qc=qc, y=y, T=T: (qc.reshape(1, Hkv, G * T, Dh),  # noqa: E731  (_block's two reshapes)
+                                           y.reshape(1, Hkv, G, T, Dh).reshape(1, H, T, Dh).transpose(1, 2).reshape(1, T, C))
+            copies = sum(o.data_ptr() not in (qc.data_ptr(), y.data_ptr()) for o in gqa())  # 0 = both views
+            seen = torch.zeros(T, V, dtype=torch.bool, device=dev)
+            eps = L[0].norm1.eps
+            parts = {
+                "trunk (all blocks)": lambda: ar._trunk(ids, pos),
+                "matmuls": lambda: [F.linear(i, ar.lin_w[m]) for b in L for m, i in (
+                    (b.attn.qkv, xc), (b.attn.out, xc), (b.mlp.w_gate, xc), (b.mlp.w_up, xc), (b.mlp.w_down, hc))],
+                "attention (mask repeat + SDPA)": lambda: [
+                    F.scaled_dot_product_attention(qa, *kv, attn_mask=mask.repeat(G, 1)) for kv in ar.kv],
+                "GQA reshape copies": (lambda: [gqa() for _ in L]) if copies else None,
+                "RMSNorm": lambda: [(b.norm1(x), b.norm2(x), *((b.attn.q_norm(q), b.attn.k_norm(k)) if qk else ()))
+                                    for b in L],
+                "RoPE": lambda: [(b.attn.rope.rotate(qn, pos), b.attn.rope.rotate(kn, pos)) for b in L],
+            }
+            col = f"T={T}"
+            for name, fn in parts.items():
+                trunk.setdefault(name, {})[col] = us(fn) if fn else 0.0
+            trunk.setdefault("other (casts, residual, SwiGLU, KV writes)", {})[col] = \
+                trunk["trunk (all blocks)"][col] - sum(trunk[n][col] for n in list(parts)[1:])
+            trunk.setdefault("lm_head + penalty + argmax", {})[col] = us(lambda: _pick(ar._main_logits(h)[0], seen, pen))
+            trunk.setdefault("RMSNorm as F.rms_norm (fused?)", {})[col] = us(lambda: [
+                (F.rms_norm(x, (C,), w[0], eps), F.rms_norm(x, (C,), w[1], eps),
+                 *((F.rms_norm(q, (Dh,), w[2], eps), F.rms_norm(k, (Dh,), w[3], eps)) if qk else ())) for w in rms_w])
+    return {"timer": "CUDA graphs" if dev.type == "cuda" else "eager (CPU: smoke only)", "dtype": str(ar.cd)[6:],
+            "reps": reps, "inner": inner, "S": S, "reset_us": reset_us, "step": step, "trunk": trunk}
+
+
+def print_profile(p: dict, ks: list[int]) -> None:
+    cols, Ts = ["AR", *(f"k={k}" for k in ks)], ["T=1", "T=2", "T=3"]
+    st, tr = p["step"], p["trunk"]
+    print(f"\n[profile] {p['dtype']} {p['timer']}: us per call, each piece timed alone ({p['inner']} calls per graph x "
+          f"{p['reps']} replays), n / o / s reset after each call ({p['reset_us']['AR']:.1f} us, subtracted) | "
+          f"static KV {p['S']} slots")
+    order = ["AR step", "begin", *[f"{w}({j})" for j in range(1, max(ks, default=0) + 1) for w in ("window", "draft")],
+             "verify", "step (one graph)", "sum of pieces"]
+    print(f"{'step piece':20} | " + " | ".join(f"{c:>8}" for c in cols))
+    for name in [n for n in order if n in st]:
+        print(f"{name:20} | " + " | ".join(f"{st[name][c]:8.1f}" if c in st[name] else f"{'-':>8}" for c in cols))
+    print(f"\n{'trunk part':42} | " + " | ".join(f"{c:>8}" for c in Ts))
+    for name, d in tr.items():
+        print(f"{name:42} | " + " | ".join(f"{d[c]:8.1f}" for c in Ts))
+    ar = st["AR step"]["AR"]
+    for k in ks:
+        c, T = f"k={k}", f"T={k + 1}"
+        dt = {n: tr[n][T] - tr[n]["T=1"] for n in tr}
+        verify = st["verify"][c] - ar
+        print(f"\n{c}: step - AR step = {st['step (one graph)'][c] - ar:+.0f} us ({st['step (one graph)'][c] / ar:.2f}x) = "
+              f"windows {sum(st[f'window({j})'][c] for j in range(1, k + 1)):.0f} + drafts "
+              f"{sum(st[f'draft({j})'][c] for j in range(1, k + 1)):.0f} + begin {st['begin'][c]:.0f} + verify - AR step "
+              f"{verify:+.0f}\n  verify - AR step = trunk {T} - T=1 {dt['trunk (all blocks)']:+.0f} (GQA copies "
+              f"{dt['GQA reshape copies']:+.0f}, matmuls {dt['matmuls']:+.0f}, attention "
+              f"{dt['attention (mask repeat + SDPA)']:+.0f}, RMSNorm {dt['RMSNorm']:+.0f}, RoPE {dt['RoPE']:+.0f}, other "
+              f"{dt['other (casts, residual, SwiGLU, KV writes)']:+.0f}) + lm_head / pick {dt['lm_head + penalty + argmax']:+.0f} "
+              f"+ bookkeeping {verify - dt['trunk (all blocks)'] - dt['lm_head + penalty + argmax']:+.0f}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ckpt", default="checkpoints/mtp_mini_1500/ckpt.pt")
@@ -87,6 +230,9 @@ def main():
     ap.add_argument("--only", nargs="+", default=[],
                     help="keep only these speculative decoders (table names, e.g. 'graph k=2 v8192'); ARs always run")
     ap.add_argument("--json", default="", help="also write every table row (and its decoder settings) here")
+    ap.add_argument("--profile-step", action="store_true",
+                    help="instead of the table: us per piece of one decode step and of the trunk at T = 1..3 (CUDA "
+                         "graphs); uses --draft-k, the last --draft-vocab, --amp-dtype, --rep-penalty")
     args = ap.parse_args()
 
     device = torch.device("cpu" if args.cpu or not torch.cuda.is_available() else "cuda")
@@ -125,6 +271,15 @@ def main():
         print("[engine] graph skipped: CUDA graphs need a CUDA device")
     # name -> {"ar": name of its engine's AR, "fn", settings}; each engine's AR comes before its speculative decoders
     S = max(len(ids) for _, ids in prompts) + N + 2 * len(model.mtp) + 1  # static KV length: no unused slots read
+    if args.profile_step:
+        K = args.draft_vocab[-1]
+        prof = profile_step(model, N, ks, lists.get(K), pen, amp, torch.tensor([prompts[0][1]], device=device), S)
+        print_profile(prof, ks)
+        if args.json:
+            with open(args.json, "w") as f:
+                json.dump({"ckpt": args.ckpt, "amp": str(amp or torch.float32)[6:], "rep_penalty": pen,
+                           "draft_vocab": K, "profile": prof}, f, indent=1)
+        return
     decoders = {}
     for e in engines:
         pre = "" if e == "eager" else e + " "
