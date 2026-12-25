@@ -134,6 +134,38 @@ def test_make_optimizer_puts_only_the_block_matrices_on_muon():
     assert ids(muon) and all(names[i].startswith("mtp.") for i in ids(adamw) + ids(muon))
 
 
+def test_frozen_trunk_heads_on_muon_keep_the_output_head_and_norms_off_it():
+    """Round 17 (D=3 heads on a frozen trunk, train.optimizer muon, model.mtp_vocab): the MTP heads have no output
+    projection of their own: every head scores with the trunk's lm_head (= tok_emb), and the shortlist only indexes
+    its rows (no new param). So after freeze_trunk, Muon gets exactly the heads' hidden matrices (proj = the
+    [h, e] input fuse, the block's attention / MLP), AdamW exactly their 1D norm weights (no bias anywhere), and
+    the output head none: one step leaves tok_emb / lm_head and the trunk as they were and moves every head param."""
+    K = 16
+    model = tiny(depth=3, qk_norm=True, mtp_vocab=K)
+    assert [n for n, _ in model.named_parameters()] == [n for n, _ in tiny(depth=3, qk_norm=True).named_parameters()]
+    assert model.lm_head.weight is model.tok_emb.weight  # tied: one [V, d] matrix for every head's logits
+    mtp = {n: p for n, p in model.named_parameters() if n.startswith("mtp.")}
+    mat = {n for n, p in mtp.items() if p.dim() == 2}
+    assert {n.split(".", 2)[2] for n in mat} == {"proj.weight", "block.attn.qkv.weight", "block.attn.out.weight",
+                                                 "block.mlp.w_gate.weight", "block.mlp.w_up.weight",
+                                                 "block.mlp.w_down.weight"}, mat  # no output head among them
+    assert all(p.dim() == 1 and "norm" in n for n, p in mtp.items() if n not in mat), sorted(mtp)  # norms, no bias
+    model.freeze_trunk()
+    model.set_shortlist(torch.arange(K))
+    names = {id(p): n for n, p in model.named_parameters()}
+    ids = lambda o: {names[id(p)] for g in o.param_groups for p in g["params"]}  # noqa: E731
+    adamw, muon = make_optimizer(model, {**TC, "muon_ns_dtype": "fp32"})
+    assert ids(muon) == mat and ids(adamw) == set(mtp) - mat, (ids(muon), ids(adamw))
+    assert all(g["mtp"] for o in (adamw, muon) for g in o.param_groups)  # every group a head group
+    before = {n: p.detach().clone() for n, p in model.named_parameters()}
+    x = torch.randint(0, V, (2, 24), generator=torch.Generator().manual_seed(0))
+    model(x)[0].backward()
+    for o in (adamw, muon):
+        o.step()
+    moved = {n for n, p in model.named_parameters() if not torch.equal(p, before[n])}
+    assert moved == set(mtp), (sorted(moved ^ set(mtp)))  # tok_emb (= lm_head), layers, norm: untouched
+
+
 def train_step(model, opts, scheds, scaler, ids, inf: bool = False) -> tuple[torch.Tensor, bool]:
     for o in opts:
         o.zero_grad(set_to_none=True)

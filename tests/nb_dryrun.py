@@ -635,11 +635,14 @@ assert d15["profile"]["gpu0_fp32"]["dtype"] == "float32" and d15["profile"]["gpu
 assert "gpu0_fp32 [profile] float32" in txt and "gpu0 [profile] float16" in txt and "gpu1: bench only, " in txt, txt
 assert txt.index("gpu0_fp32 [profile]") < txt.index("gpu0 [profile]") and "k=3: step - AR step" in txt, txt
 assert "@gpu1 |   3.9175 | -       |  2600 |     286 |" in txt and "failed" not in txt, txt  # the input's own row
-print("\n================ DEV 2lane, the Settings defaults (round 16: Muon muon_lr 3.0e-3 | 0.75e-3, seed 1338, AR 4500) ================")
+print("\n================ DEV 2lane, round 16 (Muon muon_lr 3.0e-3 | 0.75e-3, seed 1338, AR 4500) ================")
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    d16 = phase("DEV", base=False)  # Settings as they are; no input: nothing reads @lanes
+    d16 = phase("DEV", 'DEV_N = DEV_FROM_STEP = 4500\nAR_ARGS = ["model.mtp_depth=0", "train.eval_every=500", "train.seed=1338"]\n'
+                'MUON = AR_ARGS + ["train.optimizer=muon", "train.muon_ns_dtype=fp16"]\n'
+                'DEV_GPU0_ARGS = MUON + ["train.muon_lr=3.0e-3"]\nDEV_GPU1_ARGS = MUON + ["train.muon_lr=0.75e-3"]',
+                base=False)  # round 16's Settings; no input: nothing reads @lanes
 print(buf.getvalue())
 c, txt = dict(CMDS), buf.getvalue()
 assert LANES[-2:] == [{"0": ["gpu0"], "1": ["gpu1"]}, {}], LANES[-2:]  # both train side by side, no bench (AR lanes)
@@ -660,6 +663,41 @@ gap = f"{r1['eval']['val/loss'] - r0['eval']['val/loss']:+.4f}"
 assert f"gpu1  | {r1['eval']['val/loss']:8.4f} | {gap} |  4500 | {r1['eval']['train_time']:7.0f} |" in txt, txt
 gaps = " | ".join(f"{s} {r1['evals'][str(s)]['val/loss'] - r0['evals'][str(s)]['val/loss']:+.4f}" for s in range(500, 4501, 500))
 assert f"gpu1 - AR by step: {gaps}\n" in txt, txt  # the same schedule: every eval, to the last step, no cut note
+assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
+print("\n================ DEV 2lane, the Settings defaults (round 17: D=3 heads AdamW | Muon on round 14's @gpu1) ================")
+IN17 = f"{OUT}/input17/round14-output"  # round 14's output: gpu0 AdamW at 5000 (not read), gpu1 Muon at 4500
+for lane, loss, steps in (("gpu0", 4.0211, 5000), ("gpu1", 3.9239, 4500)):
+    os.makedirs(f"{IN17}/checkpoints/DEV/{lane}")
+    json.dump({"model": 1, "step": steps, "config": {"model": {"mtp_depth": 0}}}, open(f"{IN17}/checkpoints/DEV/{lane}/ckpt.pt", "w"))
+    with open(f"{IN17}/checkpoints/DEV/{lane}/metrics.jsonl", "w") as m:
+        for s in range(500, steps + 1, 500):
+            m.write(json.dumps({"step": s, "train_time": s * 0.186, "val/loss": loss + 0.3 * (1 - s / steps), "val/acc": 0.3}) + "\n")
+json.dump({"runs": {}}, open(f"{IN17}/results_DEV.json", "w"))
+CMDS.clear()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    d17 = phase("DEV", f'DEV_FROM = "{OUT}/input17"', base=False)  # Settings as they are, the input attached
+print(buf.getvalue())
+c, txt, ck1 = dict(CMDS), buf.getvalue(), f"{IN17}/checkpoints/DEV/gpu1/ckpt.pt"
+assert LANES[-2:] == [{"0": ["gpu0", "gpu0_bench"], "1": ["gpu1", "gpu1_bench"]}, {}], LANES[-2:]  # fp16 bench only
+assert all(d17["status"].values()) and sorted(c) == ["gpu0", "gpu0_bench", "gpu1", "gpu1_bench"], (sorted(c), d17["status"])
+for n in ("gpu0", "gpu1"):  # paired: one trunk, one seed (the same head init and batches); only the heads' optimizer differs
+    assert last(c[n], "train.init_from") == f"train.init_from={ck1}" and "train.freeze_trunk=true" in c[n], c[n]
+    assert last(c[n], "train.seed") == "train.seed=1338" and last(c[n], "model.mtp_depth") == "model.mtp_depth=3", c[n]
+    assert last(c[n], "model.mtp_vocab") == "model.mtp_vocab=8192" and last(c[n], "model.mtp_ce_frac") == "model.mtp_ce_frac=1.0"
+    assert last(c[n], "train.lr") == "train.lr=3e-3" and last(c[n], "train.max_steps") == "train.max_steps=2600"
+    assert last(c[n], "train.warmup_steps") == "train.warmup_steps=50" and last(c[n], "train.eval_every") == "train.eval_every=500"
+    assert not any(x.startswith("train.muon_lr=") for x in c[n]), c[n]  # Muon at the heads' train.lr
+    assert sorted(map(int, d17["runs"][n]["evals"])) == [500, 1000, 1500, 2000, 2500, 2600] and d17["runs"][n]["steps"] == 2600
+    assert arg(c[f"{n}_bench"], "--draft-k") == ["1", "2", "3"] and arg(c[f"{n}_bench"], "--amp-dtype") == ["fp16"]
+    assert arg(c[f"{n}_bench"], "--ckpt") == [f"{OUT}/checkpoints/DEV/{n}/ckpt.pt"], c[f"{n}_bench"]  # its own heads
+    assert f"{n} from @gpu1 (frozen trunk" in txt, txt
+assert last(c["gpu1"], "train.optimizer") == "train.optimizer=muon" and last(c["gpu1"], "train.muon_ns_dtype") == "train.muon_ns_dtype=fp16"
+assert not any(x.startswith(("train.optimizer=", "train.muon_ns_dtype=")) for x in c["gpu0"]), c["gpu0"]  # AdamW heads
+assert sorted(d17["inputs"]) == ["@gpu1"] and d17["inputs"]["@gpu1"]["eval"]["val/loss"] == 3.9239 and d17["base"] is None
+assert sorted(d17["bench"]) == ["gpu0", "gpu1"] and d17["profile"] == {} and d17["probe"] == {}
+assert f"input @gpu1: {ck1} | step 4500 | mtp_depth 0" in txt and "input @gpu0" not in txt, txt  # gpu0 at 5000: unread
+assert "@gpu1 |   3.9239 | -       |  4500 |     837 |" in txt and "of @gpu1's 837 s for 4500" in txt, txt
 assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
 
 print("\nDRY RUN OK")
