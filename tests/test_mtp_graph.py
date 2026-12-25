@@ -202,30 +202,41 @@ def test_block_layouts_are_views(dev, T):
 
 @pytest.mark.parametrize("dev", ["cpu", pytest.param("cuda", marks=needs_cuda)])
 def test_profile_step_times_every_piece(dev, trained, capsys):
-    """bench_mtp_decode --profile-step: every step piece of every draft_k and every trunk part at T = 1..3 gets a
-    time (on CUDA each piece captured and replayed as its own graph), and the end-to-end decode its prefill and loop."""
+    """bench_mtp_decode --profile-step: every step piece of every draft_k and every trunk part at T = 1..4 (k=3's
+    verify) gets a time (on CUDA each piece captured and replayed as its own graph), the matmul attention its error
+    to fp64 next to SDPA's, and the end-to-end decode its prefill and loop."""
     from bench_mtp_decode import PARTS, print_profile, profile_step
-    model = copy.deepcopy(tiny(2, qk_norm=True)).to(dev).eval()
+    model = copy.deepcopy(tiny(3, qk_norm=True)).to(dev).eval()
     prompts = [torch.randint(1, V, (1, n), generator=torch.Generator().manual_seed(n)).to(dev) for n in (9, 5)]
-    p = profile_step(model, 20, [1, 2], draft_ids("half", trained).to(dev), 1.3,
-                     torch.float16 if dev == "cuda" else None, prompts, 9 + 20 + 2 * 2 + 1, reps=2, inner=2)
-    assert set(p["step"]) == {"AR step", "begin", "window(1)", "draft(1)", "window(2)", "draft(2)", "verify",
+    p = profile_step(model, 20, [1, 2, 3], draft_ids("half", trained).to(dev), 1.3,
+                     torch.float16 if dev == "cuda" else None, prompts, 9 + 20 + 2 * 3 + 1, reps=2, inner=2)
+    assert set(p["step"]) == {"AR step", "begin", *(f"{w}({j})" for j in (1, 2, 3) for w in ("window", "draft")), "verify",
                               "step (one graph)", "sum of pieces", *(["AR step (cold)"] if dev == "cuda" else [])}
-    assert set(p["step"]["window(2)"]) == {"k=2"} and set(p["step"]["verify"]) == {"k=1", "k=2"}
-    assert list(p["trunk"]) == PARTS and all(set(d) == {"T=1", "T=2", "T=3"} for d in p["trunk"].values())
+    assert set(p["step"]["window(3)"]) == {"k=3"} and set(p["step"]["verify"]) == {"k=1", "k=2", "k=3"}
+    Ts = {"T=1", "T=2", "T=3", "T=4"}
+    assert list(p["trunk"]) == PARTS and all(set(d) == Ts for d in p["trunk"].values())
     copies = p["trunk"]["q cast + GQA fold / unfold"]  # timed when it copies: q's cast (CUDA fp16), q's slice (T > 1)
-    assert copies["T=2"] > 0 and copies["T=3"] > 0 and (copies["T=1"] > 0) == (dev == "cuda"), copies
-    alt = p["alt"]
-    assert len(alt) == 4 and alt["SDPA forced math"]["T=2"] > 0 and alt["RoPE per block (before)"]["T=1"] > 0
+    assert all(copies[f"T={T}"] > 0 for T in (2, 3, 4)) and (copies["T=1"] > 0) == (dev == "cuda"), copies
+    alt, bmm = p["alt"], [f"baddbmm + softmax + bmm, {d} scores" for d in ("float32", "float16")[: 1 + (dev == "cuda")]]
+    assert list(alt) == ["SDPA, bool mask repeated per block (before)", "SDPA forced mem-efficient", "SDPA forced math",
+                         *bmm, "RoPE per block (before)"] and all(set(d) == Ts for d in alt.values())
+    assert alt["SDPA forced math"]["T=2"] > 0 and alt["RoPE per block (before)"]["T=1"] > 0
+    assert all(alt[n][T] > 0 for n in bmm for T in Ts)
     assert (alt["SDPA forced mem-efficient"]["T=1"] is None) == (dev == "cpu")  # no mem-efficient kernel on CPU
-    assert set(p["e2e"]) == {"AR", "k=1", "k=2"} and p["e2e"]["AR"]["steps"] == 19 and p["prompts"] == 2
+    err = p["attn_err"]  # fp32 scores: SDPA's precision; fp16 scores round the logits once more
+    assert list(err) == ["SDPA (as the decoder runs it)", *bmm] and all(set(d) == Ts for d in err.values())
+    sdpa, f32 = err["SDPA (as the decoder runs it)"], err[bmm[0]]
+    assert all(f32[T] <= 2 * sdpa[T] + (1e-6 if dev == "cpu" else 2e-5) for T in Ts), err
+    assert all(v < (1e-5 if dev == "cpu" else 5e-3) for d in err.values() for v in d.values()), err
+    assert set(p["e2e"]) == {"AR", "k=1", "k=2", "k=3"} and p["e2e"]["AR"]["steps"] == 19 and p["prompts"] == 2
     assert all(r["prefill_ms"] > 0 and r["loop_ms"] > 0 and 0 < r["steps"] <= 19 for r in p["e2e"].values())
     assert all(r["steps"] + r["accepted"] >= 19 for r in p["e2e"].values())  # each step commits accepted + 1 tokens
     nums = [v for d in [*p["step"].values(), *p["trunk"].values(), *alt.values()] for v in d.values() if v is not None]
     assert all(torch.isfinite(torch.tensor(nums)))
-    print_profile(p, [1, 2])
+    print_profile(p, [1, 2, 3])
     out = capsys.readouterr().out
-    assert "k=1: step - AR step" in out and "k=2: step - AR step" in out and "q cast + GQA fold" in out
+    assert all(f"k={k}: step - AR step" in out for k in (1, 2, 3)) and "q cast + GQA fold" in out
+    assert "verify - AR step = trunk T=4 - T=1" in out and "attention vs fp64" in out and bmm[-1] in out
     assert "end to end, 2 prompts" in out and "k=2: loop step =" in out
     assert ("AR step (cold)" in out) == (dev == "cuda")  # CUDA: timed first, then ~1 s of warm-up
 

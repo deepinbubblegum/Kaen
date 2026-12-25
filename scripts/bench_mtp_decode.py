@@ -66,6 +66,16 @@ PARTS = ["trunk (all blocks)", "per-forward RoPE cos / sin + bias", "matmuls", "
          "lm_head + penalty + argmax"]
 
 
+def bmm_attention(qa: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    """--profile-step's matmul attention on StaticDecoder's GQA fold: qa [1, H_kv, T*G, Dh] (rows t*G+g), the
+    static k / v [1, H_kv, S, Dh] as they are (no expand, no copy: q k^T reads k transposed), bias [T*G, S] shared
+    by the kv heads. Scores and softmax in bias's dtype (fp32 = SDPA's kernels' precision), then the probabilities
+    cast to v's dtype for p v. CUDA: copy bias, q k^T, softmax, (cast,) p v = 4-5 kernels vs SDPA's one."""
+    kw = {"out_dtype": bias.dtype} if bias.dtype != qa.dtype else {}  # CPU has no baddbmm out_dtype
+    s = torch.baddbmm(bias, qa.flatten(0, 1), k.flatten(0, 1).transpose(1, 2), alpha=qa.shape[-1] ** -0.5, **kw)
+    return torch.bmm(torch.softmax(s, -1).to(v.dtype), v.flatten(0, 1)).view(qa.shape)
+
+
 def timed(fn, device):
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -91,7 +101,7 @@ def distinct4(ids: list[int]) -> float:
 def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | None, pen: float,
                  amp: torch.dtype | None, prompts: list[torch.Tensor], S: int, reps: int = 30, inner: int = 10) -> dict:
     """--profile-step: microseconds per call of each piece of a StaticDecoder step and of the trunk's parts at
-    T = 1..3 tokens. Each piece is timed alone: on CUDA `inner` calls captured in one CUDA graph and replayed `reps`
+    T = 1..max(ks) + 1 tokens (at least 3), plus alternatives to them (the matmul attention also against fp64). Each piece is timed alone: on CUDA `inner` calls captured in one CUDA graph and replayed `reps`
     times between CUDA events (the GPU never waits for the host); on CPU eagerly (a smoke check only). The
     decoder's n / o / s are reset after every call, so every call sees the same state; the reset is subtracted.
     On CUDA the AR step, timed first, is timed once more after ~1 s of AR steps: "AR step (cold)" is the first
@@ -160,8 +170,8 @@ def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | 
         qkn = a0.q_norm is not None
         gen = torch.Generator().manual_seed(0)
         rnd = lambda *shape, dtype: torch.randn(*shape, generator=gen).to(dev, dtype)  # noqa: E731
-        trunk, alt = {}, {}
-        for T in (1, 2, 3):
+        trunk, alt, err = {}, {}, {}
+        for T in range(1, max([2, *ks]) + 2):
             pos = ar.n + 1 + torch.arange(T, device=dev)
             ids = torch.randint(1, V, (T,), generator=gen).to(dev)
             x, xc, hc, h = rnd(1, T, C, dtype=ar.hdt), rnd(1, T, C, dtype=cd), rnd(1, T, hid, dtype=cd), rnd(1, T, C, dtype=ar.hdt)
@@ -202,11 +212,15 @@ def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | 
                     with sdpa_kernel(b):
                         return [F.scaled_dot_product_attention(qa, *kv, attn_mask=bias) for kv in ar.kv]
                 return fn
+            # the matmul attention with fp32 scores (SDPA's precision) and, in fp16, with fp16 ones (one kernel less);
+            # its bias in the scores' dtype once per forward, as the decoder's shared bias
+            scores = {f"baddbmm + softmax + bmm, {str(d)[6:]} scores": bias.to(d) for d in dict.fromkeys((torch.float32, cd))}
             alts = {
                 "SDPA, bool mask repeated per block (before)": lambda: [
                     F.scaled_dot_product_attention(qa, *kv, attn_mask=mask.repeat_interleave(G, 0)) for kv in ar.kv],
                 "SDPA forced mem-efficient": backend(SDPBackend.EFFICIENT_ATTENTION),
                 "SDPA forced math": backend(SDPBackend.MATH),
+                **{n: (lambda b=b, qa=qa: [bmm_attention(qa, *kv, b) for kv in ar.kv]) for n, b in scores.items()},
                 "RoPE per block (before)": lambda: [(b.attn.rope.rotate(qhn, pos), b.attn.rope.rotate(khn, pos)) for b in L],
             }
             for name, fn in alts.items():
@@ -214,6 +228,15 @@ def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | 
                     alt.setdefault(name, {})[col] = us(fn)
                 except RuntimeError:  # a backend this device / dtype doesn't have
                     alt.setdefault(name, {})[col] = None
+            k0, v0 = (t.double() for t in ar.kv[0])  # block 0's keys / values (the prompt's, then zeros)
+            ref = torch.softmax(qa.double() @ k0.transpose(-1, -2) * Dh ** -0.5 + bias.double(), -1) @ v0
+            outs = {"SDPA (as the decoder runs it)": lambda: F.scaled_dot_product_attention(qa, *ar.kv[0], attn_mask=bias),
+                    **{n: (lambda b=b, qa=qa: bmm_attention(qa, *ar.kv[0], b)) for n, b in scores.items()}}
+            for name, fn in outs.items():
+                try:
+                    err.setdefault(name, {})[col] = (fn().double() - ref).abs().max().item()
+                except RuntimeError:  # as above: no baddbmm out_dtype here
+                    err.setdefault(name, {})[col] = None
 
         # end to end as the bench decodes (graph replays on CUDA): the eager _prefill, then the step loop
         e2e = {}
@@ -229,12 +252,12 @@ def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | 
                 r["accepted"] += (0 if col == "AR" else sum(out[1]["accepted"])) / len(prompts)
     return {"timer": "CUDA graphs" if dev.type == "cuda" else "eager (CPU: smoke only)", "dtype": str(ar.cd)[6:],
             "reps": reps, "inner": inner, "S": S, "reset_us": reset_us, "step": step, "trunk": trunk, "alt": alt,
-            "N": N, "prompts": len(prompts), "e2e": e2e}
+            "attn_err": err, "N": N, "prompts": len(prompts), "e2e": e2e}
 
 
 def print_profile(p: dict, ks: list[int]) -> None:
-    cols, Ts = ["AR", *(f"k={k}" for k in ks)], ["T=1", "T=2", "T=3"]
     st, tr = p["step"], p["trunk"]
+    cols, Ts = ["AR", *(f"k={k}" for k in ks)], list(tr[PARTS[0]])
     f = lambda v: f"{v:8.1f}" if v is not None else f"{'-':>8}"  # noqa: E731
     print(f"\n[profile] {p['dtype']} {p['timer']}: us per call, each piece timed alone ({p['inner']} calls per graph x "
           f"{p['reps']} replays), n / o / s reset after each call ({p['reset_us']['AR']:.1f} us, subtracted) | "
@@ -250,6 +273,9 @@ def print_profile(p: dict, ks: list[int]) -> None:
     print("alternatives (not in the sum above):")
     for name, d in p["alt"].items():
         print(f"  {name:42} | " + " | ".join(f(d[c]) for c in Ts))
+    print("attention vs fp64 on block 0's keys / values, max |y - y_fp64|:")
+    for name, d in p["attn_err"].items():
+        print(f"  {name:42} | " + " | ".join(f"{d[c]:8.1e}" if d[c] is not None else f"{'-':>8}" for c in Ts))
     ar = st["AR step"]["AR"]
     for k in ks:
         c, T = f"k={k}", f"T={k + 1}"
