@@ -606,7 +606,7 @@ gaps = " | ".join(f"{s} {r1['evals'][str(s)]['val/loss'] - r0['evals'][str(s)]['
 assert f"gpu1 - AR by step: {gaps} (to 3500: past it one lane decays" in txt, txt  # 500..3500 only: both at the peak LR
 assert "| 4000 " not in txt.split("gpu1 - AR by step: ")[1].split("\n")[0], txt
 assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
-print("\n================ DEV 2lane, the Settings defaults (round 15: fp32 then fp16 profile on gpu0, @gpu1, bench only) ================")
+print("\n================ DEV 2lane, round 15 (fp32 then fp16 profile on gpu0, @gpu1, bench only) ================")
 IN15 = f"{OUT}/input15/round13-output"  # round 13's output as a Private Dataset: both lanes D=3 heads at step 2600
 for lane in ("gpu0", "gpu1"):
     os.makedirs(f"{IN15}/checkpoints/DEV/{lane}")
@@ -619,7 +619,8 @@ json.dump({"runs": {}}, open(f"{IN15}/results_DEV.json", "w"))
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    d15 = phase("DEV", f'DEV_FROM = "{OUT}/input15"', base=False)  # Settings as they are, the input attached
+    d15 = phase("DEV", f'DEV_FROM = "{OUT}/input15"\nDEV_N = DEV_FROM_STEP = 2600\nDEV_GPU0_ARGS = DEV_GPU1_ARGS = ["@gpu1"]\n'
+                'DEV_PROFILE = DEV_PROFILE_FP32 = ["gpu0"]', base=False)  # round 15's Settings, the input attached
 print(buf.getvalue())
 c, txt, ck1 = dict(CMDS), buf.getvalue(), [f"{IN15}/checkpoints/DEV/gpu1/ckpt.pt"]
 assert [n for n, _ in CMDS] == ["gpu0_fp32_profile", "gpu0_profile"], CMDS  # one GPU, one after the other, fp32 first
@@ -634,5 +635,31 @@ assert d15["profile"]["gpu0_fp32"]["dtype"] == "float32" and d15["profile"]["gpu
 assert "gpu0_fp32 [profile] float32" in txt and "gpu0 [profile] float16" in txt and "gpu1: bench only, " in txt, txt
 assert txt.index("gpu0_fp32 [profile]") < txt.index("gpu0 [profile]") and "k=3: step - AR step" in txt, txt
 assert "@gpu1 |   3.9175 | -       |  2600 |     286 |" in txt and "failed" not in txt, txt  # the input's own row
+print("\n================ DEV 2lane, the Settings defaults (round 16: Muon muon_lr 3.0e-3 | 0.75e-3, seed 1338, AR 4500) ================")
+CMDS.clear()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    d16 = phase("DEV", base=False)  # Settings as they are; no input: nothing reads @lanes
+print(buf.getvalue())
+c, txt = dict(CMDS), buf.getvalue()
+assert LANES[-2:] == [{"0": ["gpu0"], "1": ["gpu1"]}, {}], LANES[-2:]  # both train side by side, no bench (AR lanes)
+assert sorted(c) == ["gpu0", "gpu1"] and all(d16["status"].values()), (sorted(c), d16["status"])
+for n, lr in (("gpu0", "3.0e-3"), ("gpu1", "0.75e-3")):  # yaml floats both (3e-3 would be a string); one seed, only Muon's LR differs
+    assert last(c[n], "train.seed") == "train.seed=1338" and last(c[n], "model.mtp_depth") == "model.mtp_depth=0", c[n]
+    assert last(c[n], "train.optimizer") == "train.optimizer=muon" and last(c[n], "train.muon_ns_dtype") == "train.muon_ns_dtype=fp16"
+    assert last(c[n], "train.muon_lr") == f"train.muon_lr={lr}" and last(c[n], "train.max_steps") == "train.max_steps=4500", c[n]
+    assert last(c[n], "train.eval_every") == "train.eval_every=500" and not any(x.startswith("train.lr=") for x in c[n]), c[n]
+    assert "train.schedule=wsd" in c[n] and last(c[n], "train.decay_frac") == "train.decay_frac=0.2", c[n]
+    assert sorted(map(int, d16["runs"][n]["evals"])) == list(range(500, 4501, 500)) and d16["runs"][n]["steps"] == 4500
+    assert d16["runs"][n]["eval"]["step"] == 4500, d16["runs"][n]["eval"]
+assert float(last(c["gpu0"], "train.muon_lr")[14:]) == 2 * 1.5e-3 == 4 * float(last(c["gpu1"], "train.muon_lr")[14:])
+r0, r1 = d16["runs"]["gpu0"], d16["runs"]["gpu1"]
+assert d16["base"] == [r0["s_step"], r0["eval"]["val/loss"]] and d16["inputs"] == {} and d16["bench"] == {} and d16["profile"] == {}
+assert "v2-B 4500 steps | full val at each run's last step" in txt, txt
+gap = f"{r1['eval']['val/loss'] - r0['eval']['val/loss']:+.4f}"
+assert f"gpu1  | {r1['eval']['val/loss']:8.4f} | {gap} |  4500 | {r1['eval']['train_time']:7.0f} |" in txt, txt
+gaps = " | ".join(f"{s} {r1['evals'][str(s)]['val/loss'] - r0['evals'][str(s)]['val/loss']:+.4f}" for s in range(500, 4501, 500))
+assert f"gpu1 - AR by step: {gaps}\n" in txt, txt  # the same schedule: every eval, to the last step, no cut note
+assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
 
 print("\nDRY RUN OK")
