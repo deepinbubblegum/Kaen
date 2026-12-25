@@ -338,7 +338,8 @@ json.dump({"bench": {"gpu1": {"real:all": {d: {"n": 40, "tok_s": t, "speedup": t
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    d6 = phase("DEV", f'DEV_FROM = "{OUT}/input"\nDEV_N = 1000\nDEV_GPU0_ARGS = HEADS\nDEV_GPU1_ARGS = ["@gpu1"]\nDEV_FP32 = []\nDEV_PROBE = []')
+    d6 = phase("DEV", f'DEV_FROM = "{OUT}/input"\nDEV_N = 1000\nDEV_GPU0_ARGS = HEADS\nDEV_GPU1_ARGS = ["@gpu1"]\nDEV_FP32 = []\nDEV_PROBE = []\n'
+                      'DEV_PROFILE = ["gpu1"]')
 print(buf.getvalue())
 c, txt = dict(CMDS), buf.getvalue()
 assert [n for n, _ in CMDS] == ["gpu0", "gpu0_bench", "gpu1_bench", "gpu1_profile"] and all(d6["status"].values()), CMDS
@@ -357,15 +358,15 @@ assert sorted(d6["inputs"]) == ["@gpu0", "@gpu1"] and d6["inputs"]["@gpu0"]["eva
 assert sorted(d6["bench"]) == ["gpu0", "gpu1"] and sorted(d6["profile"]) == ["gpu1"]
 assert "gpu0 from @gpu0 (frozen trunk" in txt and "step   500 | main val" in txt and "of @gpu0's 1044 s for 4500" in txt, txt
 assert "gpu1 decoder A/B on @gpu1's checkpoint: input run (40 contexts)" in txt and "tok/s  390.8 ->" in txt, txt
-print("\n================ DEV 2lane, round 9 as planned (two heads-only lanes, lr 1.5e-3 / 3e-3, 2600 steps) ================")
+print("\n================ DEV 2lane, the Settings defaults (round 9: two heads-only lanes, lr 1.5e-3 / 3e-3, 2600 steps) ================")
 CMDS.clear()
 buf = io.StringIO()
-ROUND9 = f'DEV_FROM = "{OUT}/input"\nDEV_N = 2600\nDEV_GPU0_ARGS = HEADS\nDEV_GPU1_ARGS = HEADS + ["train.lr=3e-3"]\n'
 with contextlib.redirect_stdout(buf):
-    d7 = phase("DEV", ROUND9 + 'DEV_FP32 = ["gpu0"]\nDEV_PROBE = []')
+    d7 = phase("DEV", f'DEV_FROM = "{OUT}/input"')
 print(buf.getvalue())
 c, txt = dict(CMDS), buf.getvalue()
-assert sorted(c) == ["gpu0", "gpu0_bench", "gpu0_fp32_bench", "gpu1", "gpu1_bench", "gpu1_profile"] and all(d7["status"].values()), sorted(c)
+assert sorted(c) == ["gpu0", "gpu0_bench", "gpu0_fp32_bench", "gpu0_probe", "gpu1", "gpu1_bench", "gpu1_probe"], sorted(c)
+assert all(d7["status"].values()), d7["status"]
 for n in ("gpu0", "gpu1"):
     assert f"train.init_from={IN}/checkpoints/DEV/gpu0/ckpt.pt" in c[n] and "train.freeze_trunk=true" in c[n], c[n]
     assert last(c[n], "train.max_steps") == "train.max_steps=2600" and last(c[n], "train.warmup_steps") == "train.warmup_steps=50"
@@ -375,8 +376,10 @@ assert not [x for x in c["gpu0"] if x.startswith("train.lr=")] and last(c["gpu1"
 f32 = c["gpu0_fp32_bench"]
 assert arg(f32, "--amp-dtype") == ["fp32"] and arg(f32, "--ckpt") == arg(c["gpu0_bench"], "--ckpt") and arg(f32, "--real") == ["40"]
 assert arg(f32, "--json")[0].endswith("/gpu0_fp32_bench.json") and arg(c["gpu0_bench"], "--amp-dtype") == ["fp16"]
-assert arg(c["gpu1_profile"], "--ckpt")[0].endswith("/checkpoints/DEV/gpu1/ckpt.pt") and IN not in arg(c["gpu1_profile"], "--ckpt")[0]
-assert sorted(d7["inputs"]) == ["@gpu0"] and sorted(d7["bench"]) == ["gpu0", "gpu0_fp32", "gpu1"] and sorted(d7["profile"]) == ["gpu1"]
+for n in ("gpu0", "gpu1"):
+    assert arg(c[f"{n}_probe"], "--ckpt") == arg(c[f"{n}_bench"], "--ckpt") and IN not in arg(c[f"{n}_probe"], "--ckpt")[0]
+assert sorted(d7["inputs"]) == ["@gpu0"] and sorted(d7["bench"]) == ["gpu0", "gpu0_fp32", "gpu1"] and d7["profile"] == {}
+assert sorted(d7["probe"]) == ["gpu0", "gpu1"] and "gpu0 [tree probe]" in txt and "gpu1 [tree probe]" in txt
 assert all(r["same"] == r["n"] for r in d7["bench"]["gpu0_fp32"]["real:all"].values())  # the fake bench: fp32 always matches
 assert "gpu1 from @gpu0 (frozen trunk" in txt and "gpu0_fp32 fp32 graph decode" in txt and "of @gpu0's 1044 s for 4500" in txt, txt
 for bad, err in (('"/nowhere"', "Add Input"), (f'"{OUT}/input"\nDEV_FROM_STEP = 1500', "not DEV_FROM_STEP")):
@@ -386,11 +389,12 @@ for bad, err in (('"/nowhere"', "Add Input"), (f'"{OUT}/input"\nDEV_FROM_STEP = 
         raise SystemExit("expected an AssertionError")
     except AssertionError as e:
         assert err in str(e), e
-print("\n================ DEV 2lane, the Settings defaults (round 8: AR vs D=2 top-8192, 4500, fp32 + probe + profile) ================")
+print("\n================ DEV 2lane, round 8 (AR vs D=2 top-8192, 4500, fp32 + probe + profile on gpu1) ================")
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    d8 = phase("DEV")
+    d8 = phase("DEV", 'DEV_N = 4500\nDEV_GPU0_ARGS = ["model.mtp_depth=0"]\nDEV_FP32 = DEV_PROBE = DEV_PROFILE = ["gpu1"]\n'
+                      'DEV_GPU1_ARGS = ["model.mtp_depth=2", "model.mtp_ce_frac=1.0", "model.mtp_vocab=8192"]')
 print(buf.getvalue())
 c, txt = dict(CMDS), buf.getvalue()
 assert [n for n, _ in CMDS] == ["gpu0", "gpu1", "gpu1_bench", "gpu1_fp32_bench", "gpu1_probe", "gpu1_profile"], CMDS
