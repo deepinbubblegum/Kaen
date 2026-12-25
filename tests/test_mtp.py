@@ -711,13 +711,13 @@ def _free_port() -> int:
         return sk.getsockname()[1]
 
 
-def _train(tmp_path, name: str, world: int, batch: int, *extra: str, ok: bool = True):
-    """Run scripts/train_ar_baseline.py on CPU (CUDA hidden) as `world` torchrun-style ranks over gloo; tiny
-    MTPLM on synthetic data, 4 steps. Returns (final checkpoint, metrics.jsonl records, rank 0's log); with
-    ok=False the run must fail: returns rank 0's stderr."""
+def _train(tmp_path, name: str, world: int, batch: int, *extra: str, ok: bool = True, script: str = ""):
+    """Run scripts/train_ar_baseline.py (or `script`, which takes its arguments) on CPU (CUDA hidden) as `world`
+    torchrun-style ranks over gloo; tiny MTPLM on synthetic data, 4 steps. Returns (final checkpoint,
+    metrics.jsonl records, rank 0's log); with ok=False the run must fail: returns rank 0's stderr."""
     out = tmp_path / name
     root = os.path.join(os.path.dirname(__file__), "..")
-    cmd = [sys.executable, os.path.join(root, "scripts", "train_ar_baseline.py"), "--config",
+    cmd = [sys.executable, script or os.path.join(root, "scripts", "train_ar_baseline.py"), "--config",
            os.path.join(root, "configs", "mtp_mini_fast.yaml"), "--set", "data.synthetic=true",
            "model.vocab_size=64", "model.d_model=32", "model.n_layers=2", "model.n_heads=4", "model.n_kv_heads=2",
            "model.max_seq_len=64", "model.ce_chunk=16", "model.mtp_ce_frac=1.0", "train.seq_len=16",
@@ -755,6 +755,47 @@ def test_ddp_two_ranks_equal_one_process_with_the_global_batch(tmp_path):
     assert ck2["model"].keys() == ck1["model"].keys() and not any(k.startswith("module.") for k in ck2["model"])
     for k, v in ck1["model"].items():
         torch.testing.assert_close(ck2["model"][k], v, atol=1e-4, rtol=1e-3, msg=k)
+
+
+BATCH_LOG = """import json, os, sys
+sys.path.insert(0, {scripts!r})
+import train_ar_baseline as t
+rows, init, batch = [], t.BlockData.__init__, t.BlockData.batch
+def _init(self, cfg, row_len, vocab_size, split, *a):
+    init(self, cfg, row_len, vocab_size, split, *a)
+    self.split = split
+def _batch(self, n):
+    x = batch(self, n)
+    if self.split == "train":
+        rows.append(x.tolist())
+    return x
+t.BlockData.__init__, t.BlockData.batch = _init, _batch
+t.main()
+out = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("train.out_dir="))
+json.dump(rows, open(os.path.join(out, "batches.json"), "w"))
+"""
+
+
+@pytest.mark.slow  # trains in subprocesses (~30 s): pytest -m slow, or the Kaggle CPU notebook
+def test_ar_and_mtp_runs_of_one_seed_train_on_the_same_batches(tmp_path):
+    """DEV compares an AR lane with an MTP lane of the same seed: both must read the same rows in the same order.
+    The sampler's permutation has its own generator, so MTP's extra global RNG use (its modules' init, the
+    mtp_ce_frac randperm) cannot move the data; a second seed must."""
+    driver = tmp_path / "batch_log.py"
+    driver.write_text(BATCH_LOG.format(scripts=os.path.join(os.path.dirname(__file__), "..", "scripts")))
+    g = torch.Generator().manual_seed(17)
+    for split in ("train", "val"):
+        torch.randint(1, 64, (4000,), generator=g).to(torch.int16).numpy().tofile(tmp_path / f"{split}.bin")
+    data = ["data.synthetic=false", f"data.train_bin={tmp_path / 'train.bin'}", f"data.val_bin={tmp_path / 'val.bin'}",
+            "train.max_steps=6"]
+    runs = {"ar": ["model.mtp_depth=0"], "mtp": ["model.mtp_depth=2", "model.mtp_vocab=16"],
+            "mtp_f05": ["model.mtp_depth=2", "model.mtp_ce_frac=0.5"], "seed2": ["model.mtp_depth=0", "train.seed=7"]}
+    got = {}
+    for name, extra in runs.items():
+        _train(tmp_path, name, 1, 4, *data, *extra, script=str(driver))
+        got[name] = json.loads((tmp_path / name / "batches.json").read_text())
+    assert len(got["ar"]) == 6 and got["mtp"] == got["ar"] and got["mtp_f05"] == got["ar"]
+    assert got["seed2"] != got["ar"]
 
 
 @pytest.mark.slow  # trains in subprocesses (~30 s): pytest -m slow, or the Kaggle CPU notebook

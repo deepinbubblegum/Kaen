@@ -3,7 +3,10 @@ the trainer's and the bench's formats (tests/test_notebook.py checks the parser 
 
     python tests/nb_dryrun.py notebooks/kaen_mtp_kaggle.ipynb   # prints DRY RUN OK; tests/test_notebook.py runs it
 """
-import glob, json, os, re, sys, tempfile, time
+import contextlib, glob, io, json, os, re, sys, tempfile, time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+from bench_mtp_decode import print_profile  # noqa: E402  (the fake --profile-step log is the real report)
 
 nb = json.load(open(sys.argv[1], encoding="utf-8"))
 cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
@@ -18,7 +21,31 @@ def arg(cmd, flag):
     return cmd[i: next((j for j in range(i, len(cmd)) if cmd[j].startswith("--")), len(cmd))]
 
 
+def fake_profile(ks):
+    step = {"AR step": {"AR": 3500.0}}
+    for k in ks:
+        pieces = {"begin": 15.0, **{f"{p}({j})": 330.0 if p == "window" else 80.0 for j in range(1, k + 1)
+                                    for p in ("window", "draft")}, "verify": 3500.0 + 300 * k}
+        for n, v in pieces.items():
+            step.setdefault(n, {})[f"k={k}"] = v
+        step.setdefault("step (one graph)", {})[f"k={k}"] = 0.98 * sum(pieces.values())
+        step.setdefault("sum of pieces", {})[f"k={k}"] = sum(pieces.values())
+    parts = ["trunk (all blocks)", "matmuls", "attention (mask repeat + SDPA)", "GQA reshape copies", "RMSNorm", "RoPE",
+             "other (casts, residual, SwiGLU, KV writes)", "lm_head + penalty + argmax", "RMSNorm as F.rms_norm (fused?)"]
+    trunk = {n: {f"T={T}": 100.0 * (i + 1) + 20 * T for T in (1, 2, 3)} for i, n in enumerate(parts)}
+    return {"timer": "CUDA graphs", "dtype": "float16", "reps": 30, "inner": 10, "S": 389, "reset_us": {"AR": 10.0},
+            "step": step, "trunk": trunk}
+
+
 def fake_bench_json(cmd, log):
+    if "--profile-step" in cmd:
+        ks, buf = [int(k) for k in arg(cmd, "--draft-k")], io.StringIO()
+        prof = fake_profile(ks)
+        json.dump({"profile": prof}, open(arg(cmd, "--json")[0], "w"))
+        with contextlib.redirect_stdout(buf):
+            print_profile(prof, ks)
+        open(log, "w").write("[bench] ...\n" + buf.getvalue())
+        return True
     engines, vocab = arg(cmd, "--engine"), [int(v) for v in arg(cmd, "--draft-vocab")]
     ks = [int(k) for k in arg(cmd, "--draft-k")]
     amp, real = arg(cmd, "--amp-dtype")[0], int(arg(cmd, "--real")[0])
@@ -211,7 +238,8 @@ FAIL.clear()
 print("\n================ DEV 2lane (defaults: AR baseline + MTP) ================")
 CMDS.clear()
 d1 = phase("DEV", 'DEV_GPU0_ARGS = ["model.mtp_depth=0"]\nDEV_GPU1_ARGS = []\nDEV_AR = None')
-assert d1["mode"] == "2lane" and all(d1["status"].values()) and sorted(d1["status"]) == ["gpu0", "gpu1", "gpu1_bench"], d1["status"]
+assert d1["mode"] == "2lane" and all(d1["status"].values()), d1["status"]
+assert sorted(d1["status"]) == ["gpu0", "gpu1", "gpu1_bench", "gpu1_profile"], d1["status"]
 assert d1["base"] == [0.119, d1["runs"]["gpu0"]["eval"]["val/loss"]], d1["base"]
 assert sorted(d1["bench"]) == ["gpu1"] and sorted(d1["bench"]["gpu1"]["real:all"]) == ["graph AR", "graph k=1 v8192", "graph k=2 v8192"]
 assert sorted(d1["bench"]["gpu1"]) == ["real:all", "real:code", "real:latin", "real:thai"]
@@ -224,21 +252,27 @@ b = cmds["gpu1_bench"]
 assert b[b.index("--engine") + 1:b.index("--draft-k")] == ["graph"] and arg(b, "--draft-vocab") == ["8192"]
 assert arg(b, "--real") == ["12"] and arg(b, "--repeats") == ["1"] and "--stop" not in b
 assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
-print("\n================ DEV 2lane, the Settings defaults (round 4: AR + D=2 top-8192 head CE) ================")
+print("\n================ DEV 2lane, the Settings defaults (round 5: seed 1338, AR + D=2 top-8192, profile) ================")
 CMDS.clear()
 d2 = phase("DEV")
 assert d2["base"] == [0.119, d2["runs"]["gpu0"]["eval"]["val/loss"]] and sorted(d2["bench"]) == ["gpu1"], d2
 c = dict(CMDS)
-assert "model.mtp_depth=0" in c["gpu0"] and "gpu0_bench" not in c
+assert "model.mtp_depth=0" in c["gpu0"] and "gpu0_bench" not in c and "gpu0_profile" not in c
 assert {"model.mtp_depth=2", "model.mtp_ce_frac=1.0", "model.mtp_vocab=8192"} <= set(c["gpu1"]), c["gpu1"]
+assert all([x for x in c[n] if x.startswith("train.seed=")][-1] == "train.seed=1338" for n in ("gpu0", "gpu1"))
 assert arg(c["gpu1_bench"], "--draft-vocab") == ["8192"] and arg(c["gpu1_bench"], "--draft-k") == ["1", "2"]
 assert sorted(d2["bench"]["gpu1"]["real:all"]) == ["graph AR", "graph k=1 v8192", "graph k=2 v8192"]
+pr = c["gpu1_profile"]
+assert "--profile-step" in pr and arg(pr, "--draft-k") == ["1", "2"] and arg(pr, "--draft-vocab") == ["8192"]
+assert arg(pr, "--ckpt") == arg(c["gpu1_bench"], "--ckpt") and arg(pr, "--real") == ["12"] and "--engine" not in pr
+assert sorted(d2["profile"]) == ["gpu1"] and d2["profile"]["gpu1"]["step"]["AR step"] == {"AR": 3500.0}
 print("\n================ DEV 2lane, two MTP runs against a pasted AR; one with its own shortlist K ================")
 CMDS.clear()
 d4 = phase("DEV", 'DEV_GPU0_ARGS = ["model.mtp_depth=1", "model.mtp_vocab=4096", "train.eval_vocab=4096"]\n'
-                  'DEV_AR = (0.228, 4.6849)')
+                  'DEV_AR = (0.228, 4.6849)\nDEV_PROFILE = False')
 c = dict(CMDS)
 assert d4["base"] == [0.228, 4.6849] and sorted(d4["bench"]) == ["gpu0", "gpu1"], d4
+assert d4["profile"] == {} and not any(n.endswith("_profile") for n in c), sorted(c)
 assert arg(c["gpu0_bench"], "--draft-vocab") == ["4096"] and arg(c["gpu1_bench"], "--draft-vocab") == ["8192"]
 assert sorted(d4["bench"]["gpu0"]["real:all"]) == ["graph AR", "graph k=1 v4096", "graph k=2 v4096"], d4["bench"]["gpu0"]
 print("\n================ DEV ddp ================")
@@ -246,5 +280,5 @@ CMDS.clear()
 d3 = phase("DEV", 'DEV_MODE = "ddp"\nDEV_GPU0_ARGS = ["model.mtp_ce_frac=0.25"]\nDEV_AR = (0.225, 4.40)')
 c = dict(CMDS)["ddp"]
 assert "torch.distributed.run" in c and "train.batch_size=16" in c and "model.mtp_ce_frac=0.25" in c, c
-assert sorted(d3["status"]) == ["ddp", "ddp_bench"] and all(d3["status"].values()), d3["status"]
+assert sorted(d3["status"]) == ["ddp", "ddp_bench", "ddp_profile"] and all(d3["status"].values()), d3["status"]
 print("\nDRY RUN OK")
