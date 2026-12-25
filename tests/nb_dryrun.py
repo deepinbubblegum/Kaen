@@ -127,7 +127,9 @@ def fake_run(cmd, log, gpus="0", timeout=900):
         if comp and "compile" in FAIL:
             open(log, "w").write("torch._inductor.exc.InductorError: RuntimeError: Triton: sm_75 unsupported\n")
             return False
-        muon = kv.get("train.optimizer") == "muon"  # its NS steps cost a little; the fake gives it -0.03
+        # its NS steps cost a little; the fake gives it -0.03. shortcut: Muon only from the flag (the config's default,
+        # muon in v2-B since 2026-12-26, is not read): fake numbers only, upgrade if a section asserts a flagless Muon lane
+        muon = kv.get("train.optimizer") == "muon"
         s *= (0.8 if comp else 1) * (0.9 if lig else 1) * (1.03 if muon else 1)
         base = (4.70 if ar else 4.66) + (seed - 1337) * 0.004 - 0.05 * (steps > 4500) - 0.03 * muon
         os.makedirs(out, exist_ok=True)

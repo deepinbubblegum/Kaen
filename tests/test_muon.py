@@ -11,7 +11,8 @@ from kaen.utils.muon import Muon, newton_schulz, ns_dtype_for
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 from test_mtp import V, _train, needs_cuda, tiny  # noqa: E402
-from train_ar_baseline import load_optimizers, lr_lambda, make_optimizer, optimizer_step, save_checkpoint  # noqa: E402
+from train_ar_baseline import (load_config, load_optimizers, lr_lambda, make_optimizer, optimizer_step,  # noqa: E402
+                                save_checkpoint)
 
 SHAPES = [(64, 32), (64, 32), (32, 32), (32, 128), (128, 32)]  # two of one shape share a batched Newton-Schulz
 TC = {"weight_decay": 0.1, "lr": 1e-2, "betas": [0.9, 0.95], "fused_adamw": False, "optimizer": "muon",
@@ -164,6 +165,21 @@ def test_frozen_trunk_heads_on_muon_keep_the_output_head_and_norms_off_it():
         o.step()
     moved = {n for n, p in model.named_parameters() if not torch.equal(p, before[n])}
     assert moved == set(mtp), (sorted(moved ^ set(mtp)))  # tok_emb (= lm_head), layers, norm: untouched
+
+
+def test_v2b_config_defaults_to_muon_with_fp16_newton_schulz():
+    """configs/mtp_v2b_kaggle_t4x2.yaml (the 22M recipe: DEV, P2c_fast) trains on Muon with fp16 Newton-Schulz at
+    muon_lr = train.lr unless told otherwise (rounds 12-17); --set train.optimizer=adamw still gives the AdamW-only
+    baseline. configs/mtp_mini_fast.yaml (the CPU tests' trainer config) stays on AdamW."""
+    cfg = lambda name, *sets: load_config(os.path.join(os.path.dirname(__file__), "..", "configs", name), list(sets))  # noqa: E731
+    tc = cfg("mtp_v2b_kaggle_t4x2.yaml")["train"]
+    assert (tc["optimizer"], tc["muon_ns_dtype"], tc["muon_lr"]) == ("muon", "fp16", None), tc
+    model = tiny(depth=2)
+    adamw, muon = make_optimizer(model, {**tc, "fused_adamw": False})  # fused AdamW needs CUDA params
+    assert type(muon) is Muon and muon.ns_dtype == torch.float16 and {g["lr"] for g in muon.param_groups} == {tc["lr"]}
+    base = cfg("mtp_v2b_kaggle_t4x2.yaml", "train.optimizer=adamw")["train"]
+    assert [type(o) for o in make_optimizer(model, {**base, "fused_adamw": False})] == [torch.optim.AdamW]
+    assert cfg("mtp_mini_fast.yaml")["train"]["optimizer"] == "adamw"
 
 
 def train_step(model, opts, scheds, scaler, ids, inf: bool = False) -> tuple[torch.Tensor, bool]:
