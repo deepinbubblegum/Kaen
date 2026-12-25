@@ -25,6 +25,12 @@ its own CUDA graph; where each k's extra time over the AR step goes; then end to
 prefill and the step loop timed apart (loop time per step vs the step alone). About two minutes on a T4.
 
     python scripts/bench_mtp_decode.py --ckpt ... --amp-dtype fp16 --draft-k 1 2 --draft-vocab 8192 --profile-step
+
+--tree-probe (instead of the table): how often main's greedy token is each MTP head's #1 or #2 draft, and the
+tokens per main forward of draft trees that also try the #2s, simulated on each context's own greedy decode
+(see tree_probe), per prompt set. The k=2 chain is also decoded, as a check on the simulation.
+
+    python scripts/bench_mtp_decode.py --ckpt ... --amp-dtype fp16 --draft-vocab 8192 --real 40 --tree-probe
 """
 from __future__ import annotations
 
@@ -177,7 +183,7 @@ def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | 
                 "attention (SDPA, shared bias)": lambda: [
                     F.scaled_dot_product_attention(qa, *kv, attn_mask=bias) for kv in ar.kv],
                 "q cast + GQA layout, y copy": (lambda: [layout() for _ in L]) if copies else None,
-                "RMSNorm (F.rms_norm)": lambda: [(ar._norm(b.norm1, x), ar._norm(b.norm2, x),
+                "RMSNorm (F.rms_norm)": lambda: [(b.norm1(x), b.norm2(x),
                                                   *((ar._qk_norm(b.attn, qk),) if qkn else ())) for b in L],
                 "RoPE": lambda: [ar._rope(qkn_t, cos, sin) for _ in L],
             }
@@ -187,7 +193,7 @@ def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | 
             trunk.setdefault(PARTS[-2], {})[col] = trunk["trunk (all blocks)"][col] - sum(trunk[n][col] for n in list(parts)[1:])
             trunk.setdefault(PARTS[-1], {})[col] = us(lambda: _pick(ar._main_logits(h)[0], seen, pen))
 
-            # not in the sum: the code before (a bool mask repeated, module norms, RoPE per block) and forced backends
+            # not in the sum: the code before (a bool mask repeated, RoPE per block) and forced backends
             mask = torch.arange(ar.S, device=dev)[None] <= pos[:, None]
             qh, kh = qk[:, :, :H].transpose(1, 2), qk[:, :, H:].transpose(1, 2)
             qhn, khn = (a0.q_norm(qh), a0.k_norm(kh)) if qkn else (qh, kh)  # what the old RoPE got
@@ -202,8 +208,6 @@ def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | 
                     F.scaled_dot_product_attention(qa, *kv, attn_mask=mask.repeat(G, 1)) for kv in ar.kv],
                 "SDPA forced mem-efficient": backend(SDPBackend.EFFICIENT_ATTENTION),
                 "SDPA forced math": backend(SDPBackend.MATH),
-                "RMSNorm modules (before)": lambda: [(b.norm1(x), b.norm2(x), *((b.attn.q_norm(qh), b.attn.k_norm(kh))
-                                                                                  if qkn else ())) for b in L],
                 "RoPE per block (before)": lambda: [(b.attn.rope.rotate(qhn, pos), b.attn.rope.rotate(khn, pos)) for b in L],
             }
             for name, fn in alts.items():
@@ -277,6 +281,107 @@ def print_profile(p: dict, ks: list[int]) -> None:
               f"{r['prefill_ms'] - e['AR']['prefill_ms']:+.1f} ms over AR's ({r['prefill_ms'] / total[c]:.1%} of {c}'s time)")
 
 
+WALKS = {  # draft tree -> tokens accepted at a step from (rank of main's token in head 1's drafts, in head 2's)
+    "k=1": lambda r1, r2: int(r1 == 1),
+    "k=1 top-2": lambda r1, r2: int(r1 > 0),  # t_{n+1}, {d1#1, d1#2}
+    "k=2": lambda r1, r2: (r1 == 1) * (1 + (r2 == 1)),
+    "tree 5": lambda r1, r2: 1 + (r2 > 0) if r1 == 1 else int(r1 == 2),  # t_{n+1}, {d1#1, d1#2}, {d2#1, d2#2} under d1#1
+}
+
+
+@torch.no_grad()
+def tree_probe(model: MTPLM, N: int, draft_ids: torch.Tensor | None, pen: float, amp: torch.dtype | None,
+               prompts: list[tuple[str, list[int]]], S: int) -> dict:
+    """--tree-probe, per prompt set: where main's greedy token falls among each MTP head's two best drafts, and the
+    tokens per main forward of each draft tree in WALKS. Per context:
+
+    1. its greedy decode y (StaticDecoder AR, N + 3 tokens), which every lossless decoder reproduces;
+    2. one teacher-forced pass over prompt + y: at each step position n (t_{n+1} committed), head 1's two best
+       drafts for t_{n+2} and head 2's for t_{n+3} given t_{n+2} = y's (where a kept d1#1 leads), ranked as the
+       decoder ranks them: over the draft shortlist, repetition penalty on every token up to the head's input;
+    3. each tree's decode walk over those ranks, as the decoder steps: commit accepted + 1 tokens, until N. The #2
+       drafts are the same head outputs' second choices, so the trees need no extra MTP work.
+    The k=2 chain is also decoded (StaticDecoder): "decoded" checks the simulation (equal in fp32; 16-bit paths
+    may differ at near-ties). Rank shares: t+2 over every step position, t+3 where t+2's #1 is right."""
+    assert len(model.mtp) >= 2, "--tree-probe needs MTP depth >= 2"
+    dev = model.lm_head.weight.device
+    V = model.lm_head.out_features
+    sl = torch.arange(V, device=dev) if draft_ids is None else draft_ids.to(dev)
+    K = len(sl)
+    inv = torch.full((V,), K, dtype=torch.long, device=dev).index_copy_(0, sl, torch.arange(K, device=dev))
+    w = model.lm_head.weight[sl]
+    amp_ctx = torch.autocast(dev.type, dtype=amp) if amp else contextlib.nullcontext()
+    ar = StaticDecoder(model, N + 3, repetition_penalty=pen, dtype=amp, max_len=S + 3)
+    spec = StaticDecoder(model, N, speculative=True, draft_k=2, draft_vocab=draft_ids, repetition_penalty=pen,
+                         dtype=amp, max_len=S)
+    sets: dict = {}
+    for name, p in prompts:
+        prompt = torch.tensor([p], device=dev)
+        y = ar(prompt)[0]
+        out, st = spec(prompt)
+        ids = torch.cat([prompt[0], y])
+        L, n = len(ids), torch.arange(len(p) - 1, len(p) - 1 + N, device=dev)  # step positions
+        first = torch.full((K + 1,), L, dtype=torch.long, device=dev).scatter_reduce_(
+            0, inv[ids], torch.arange(L, device=dev), "amin")[:K]  # where each shortlist token first appears
+        with amp_ctx:
+            hs = model.mtp_hiddens(model.trunk(ids[None]), ids[None])  # h^k_i reads t_{i+k}
+        r = []
+        for k in (1, 2):
+            with amp_ctx:
+                logits = F.linear(model.mtp[k - 1].out_norm(hs[k - 1][0, n]), w).float()  # [N, K]
+            if pen != 1.0:  # head k at n has seen t_0 .. t_{n+k}, its input token
+                logits = torch.where(first <= (n + k)[:, None], torch.where(logits > 0, logits / pen, logits * pen), logits)
+            top, tgt = sl[logits.topk(2, -1).indices], ids[n + k + 1]
+            r.append(((top[:, 0] == tgt).long() + 2 * (top[:, 1] == tgt).long()).tolist())  # 1, 2 or 0 (neither)
+        r1, r2 = r
+        walk = {}
+        for t, f in WALKS.items():
+            i = steps = acc = 0
+            while i < N - 1:  # i + 1 tokens out (the prefill's first one included)
+                a = f(r1[i], r2[i])
+                steps, acc, i = steps + 1, acc + a, i + a + 1
+            walk[t] = (steps, acc)
+        for key in (name, "real:all") if name.startswith("real:") else (name,):
+            s = sets.setdefault(key, {"n": 0, "pos": 0, "t2": [0, 0], "t3": [0, 0], "walk": {t: [0, 0] for t in WALKS},
+                                      "decoded": [0, 0], "same": 0})
+            s["n"] += 1
+            s["pos"] += N
+            for j in (1, 2):
+                s["t2"][j - 1] += r1.count(j)
+                s["t3"][j - 1] += sum(a == 1 and b == j for a, b in zip(r1, r2))
+            for t, (steps, acc) in walk.items():
+                s["walk"][t][0] += steps
+                s["walk"][t][1] += acc
+            s["decoded"][0] += len(st["accepted"])
+            s["decoded"][1] += sum(st["accepted"])
+            s["same"] += torch.equal(out[0], y[:N])
+    order = [k for k in sets if k != "real:all"] + ["real:all"] * ("real:all" in sets)
+    res = {}
+    for key in order:
+        s = sets[key]
+        kept1 = max(s["t2"][0], 1)
+        res[key] = {"n": s["n"], "positions": s["pos"], "t2_r1": s["t2"][0] / s["pos"], "t2_r2": s["t2"][1] / s["pos"],
+                    "t3_r1": s["t3"][0] / kept1, "t3_r2": s["t3"][1] / kept1,
+                    "tok_fwd": {t: 1 + acc / steps for t, (steps, acc) in s["walk"].items()},
+                    "decoded": 1 + s["decoded"][1] / s["decoded"][0], "same": s["same"]}
+    return res
+
+
+def print_tree_probe(res: dict, N: int, K: int, pen: float, dtype: str) -> None:
+    print(f"\n[tree probe] {dtype} | {N} tokens per context | drafts from "
+          f"{f'the top {K}' if K else 'the full vocabulary'} | repetition penalty {pen}")
+    print("main's greedy token as each head's #1 / #2 draft (t+2: every step position; t+3: where t+2's #1 is right), "
+          "and tokens per main forward simulated on each context's decode (tree 5 = t+1, {d1#1, d1#2}, {d2#1, d2#2} "
+          "under d1#1; decoded k=2 checks the simulation)")
+    print(f"{'set':11} | {'n':>2} | t+2 #1 | t+2 #2 | t+3 #1 | t+3 #2 | " + " | ".join(f"{t:>9}" for t in WALKS)
+          + " | tree 5 / k=2 | decoded k=2 | lossless")
+    for key, r in res.items():
+        tf = r["tok_fwd"]
+        print(f"{key:11} | {r['n']:2d} | {r['t2_r1']:6.1%} | {r['t2_r2']:6.1%} | {r['t3_r1']:6.1%} | {r['t3_r2']:6.1%} | "
+              + " | ".join(f"{tf[t]:9.2f}" for t in WALKS) + f" | {tf['tree 5'] / tf['k=2'] - 1:+12.1%} | "
+              f"{r['decoded']:11.2f} | {r['same']:>4}/{r['n']:<3}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ckpt", default="checkpoints/mtp_mini_1500/ckpt.pt")
@@ -302,6 +407,10 @@ def main():
     ap.add_argument("--profile-step", action="store_true",
                     help="instead of the table: us per piece of one decode step and of the trunk at T = 1..3 (CUDA "
                          "graphs); uses --draft-k, the last --draft-vocab, --amp-dtype, --rep-penalty")
+    ap.add_argument("--tree-probe", action="store_true",
+                    help="instead of the table: main's greedy token as each MTP head's #1 / #2 draft, and tokens/fwd "
+                         "of draft trees simulated on each context's decode; uses the last --draft-vocab, "
+                         "--amp-dtype, --rep-penalty")
     args = ap.parse_args()
 
     device = torch.device("cpu" if args.cpu or not torch.cuda.is_available() else "cuda")
@@ -348,6 +457,15 @@ def main():
             with open(args.json, "w") as f:
                 json.dump({"ckpt": args.ckpt, "amp": str(amp or torch.float32)[6:], "rep_penalty": pen,
                            "draft_vocab": K, "profile": prof}, f, indent=1)
+        return
+    if args.tree_probe:
+        K = args.draft_vocab[-1]
+        probe = tree_probe(model, N, lists.get(K), pen, amp, prompts, S)
+        print_tree_probe(probe, N, K, pen, str(amp or torch.float32)[6:])
+        if args.json:
+            with open(args.json, "w") as f:
+                json.dump({"ckpt": args.ckpt, "amp": str(amp or torch.float32)[6:], "rep_penalty": pen,
+                           "draft_vocab": K, "probe": probe}, f, indent=1)
         return
     decoders = {}
     for e in engines:

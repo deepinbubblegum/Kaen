@@ -15,10 +15,13 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Normalize in fp32 for stability under bf16 autocast.
-        xf = x.float()
-        xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
-        return xf.type_as(x) * self.weight
+        """x * rsqrt(mean(x^2) + eps) * weight in fused kernels (fp32 accumulation inside, forward and backward). A
+        16-bit x (q / k under autocast) is normalized in fp32, rounded to its dtype, then scaled by the fp32 weight
+        (an output of the weight's dtype), as x.float() ... .type_as(x) * weight did: F.rms_norm with a weight of
+        another dtype would fall back to unfused ops and round once more."""
+        if x.dtype == self.weight.dtype:
+            return F.rms_norm(x, (x.shape[-1],), self.weight, self.eps)
+        return F.rms_norm(x, (x.shape[-1],), eps=self.eps) * self.weight
 
 
 class RotaryEmbedding(nn.Module):

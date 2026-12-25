@@ -183,7 +183,7 @@ def test_profile_step_times_every_piece(dev, trained, capsys):
     copies = p["trunk"]["q cast + GQA layout, y copy"]
     assert copies["T=2"] > 0 and copies["T=3"] > 0 and (dev == "cuda" or copies["T=1"] == 0)
     alt = p["alt"]
-    assert len(alt) == 5 and alt["SDPA forced math"]["T=2"] > 0 and alt["RMSNorm modules (before)"]["T=1"] > 0
+    assert len(alt) == 4 and alt["SDPA forced math"]["T=2"] > 0 and alt["RoPE per block (before)"]["T=1"] > 0
     assert (alt["SDPA forced mem-efficient"]["T=1"] is None) == (dev == "cpu")  # no mem-efficient kernel on CPU
     assert set(p["e2e"]) == {"AR", "k=1", "k=2"} and p["e2e"]["AR"]["steps"] == 19 and p["prompts"] == 2
     assert all(r["prefill_ms"] > 0 and r["loop_ms"] > 0 and 0 < r["steps"] <= 19 for r in p["e2e"].values())
@@ -195,3 +195,30 @@ def test_profile_step_times_every_piece(dev, trained, capsys):
     assert "k=1: step - AR step" in out and "k=2: step - AR step" in out and "q cast + GQA layout" in out
     assert "end to end, 2 prompts" in out and "k=2: loop step =" in out
     assert ("AR step (cold)" in out) == (dev == "cuda")  # CUDA: timed first, then ~1 s of warm-up
+
+
+@pytest.mark.parametrize("kind", ["none", "drop0", "half"])
+def test_tree_probe_simulates_the_decoders_walk(kind, trained, capsys):
+    """bench_mtp_decode --tree-probe: its k=2 walk over the teacher-forced ranks is the decoder's own (fp32: the
+    same tokens per forward as StaticDecoder's k=2), the trees that add #2 drafts never commit fewer per forward
+    here, and the rank shares add up."""
+    from bench_mtp_decode import WALKS, print_tree_probe, tree_probe
+    ids = shortlist(kind, trained)
+    prompts = [("real:thai", trained.pattern[torch.arange(9) % 7].tolist()),
+               ("real:code", trained.pattern[(torch.arange(5) + 3) % 7].tolist()),
+               ("python", torch.randint(1, V, (6,), generator=torch.Generator().manual_seed(6)).tolist())]
+    res = tree_probe(trained, 40, ids, 1.3, None, prompts, 9 + 40 + 2 * D + 1)
+    assert list(res) == ["real:thai", "real:code", "python", "real:all"] and res["real:all"]["n"] == 2
+    for key, r in res.items():
+        tf = r["tok_fwd"]
+        assert r["same"] == r["n"] and tf["k=2"] == pytest.approx(r["decoded"], abs=1e-12), (key, r)
+        assert set(tf) == set(WALKS) and tf["k=1 top-2"] >= tf["k=1"] and tf["tree 5"] >= tf["k=2"], (key, tf)
+        assert 0 <= r["t2_r1"] + r["t2_r2"] <= 1 and 0 <= r["t3_r1"] + r["t3_r2"] <= 1
+    real = res["real:all"]
+    if kind == "none":  # the periodic model's #1 drafts are right: nothing left for the #2s
+        assert real["t2_r1"] > 0.9 and real["tok_fwd"]["tree 5"] == real["tok_fwd"]["k=2"] > 2.5
+    if kind == "drop0":  # pattern token 0 is never drafted: its steps reject, so the k=2 walk has every outcome
+        assert real["t2_r2"] == 0 and 1.5 < real["tok_fwd"]["k=2"] < 2.9
+    print_tree_probe(res, 40, 0 if ids is None else len(ids), 1.3, "float32")
+    out = capsys.readouterr().out
+    assert "[tree probe] float32" in out and "tree 5 / k=2" in out and "real:all" in out

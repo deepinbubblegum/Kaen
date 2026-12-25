@@ -31,7 +31,7 @@ def fake_profile(ks):
         step.setdefault("step (one graph)", {})[f"k={k}"] = 0.98 * sum(pieces.values())
         step.setdefault("sum of pieces", {})[f"k={k}"] = sum(pieces.values())
     trunk = {n: {f"T={T}": 100.0 * (i + 1) + 20 * T for T in (1, 2, 3)} for i, n in enumerate(PARTS)}
-    alt = {n: {f"T={T}": 700.0 for T in (1, 2, 3)} for n in ("SDPA forced math", "RMSNorm modules (before)")}
+    alt = {n: {f"T={T}": 700.0 for T in (1, 2, 3)} for n in ("SDPA forced math", "RoPE per block (before)")}
     e2e = {"AR": {"prefill_ms": 12.0, "loop_ms": 440.0, "steps": 127.0, "accepted": 0.0},
            **{f"k={k}": {"prefill_ms": 14.0, "loop_ms": 340.0, "steps": 80.0 - 15 * k, "accepted": 50.0 + 10 * k} for k in ks}}
     return {"timer": "CUDA graphs", "dtype": "float16", "reps": 30, "inner": 10, "S": 389, "reset_us": {"AR": 10.0},

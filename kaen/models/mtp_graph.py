@@ -8,7 +8,7 @@ Static shapes:
   -inf elsewhere", so stale slots (rejected drafts, an earlier prompt) are never read and the step's shapes never
   change.
 - Per forward, not per block: the bias and the RoPE cos / sin at the forward's positions are built once and shared
-  by all its blocks. RMSNorm runs as one fused F.rms_norm; q_norm and k_norm run as one call over the q and k heads.
+  by all its blocks. q_norm and k_norm run as one F.rms_norm call over the q and k heads.
 - GQA without repeat_interleave: the G query heads that share a KV head are folded into the query length
   ([1, H_kv, G*T, Dh] against [1, H_kv, S, Dh]), which any SDPA backend runs (T4 has no Flash for enable_gqa).
 - Speculative step: MTP module k recomputes a fixed window of the last D + k positions every step (D = draft
@@ -19,8 +19,9 @@ Static shapes:
 
 Precision: dtype=None runs in the weights' dtype (fp32). dtype=fp16 / bf16 reproduces autocast's precision
 (16-bit linear / attention, fp32 residual stream and norms in the trunk) with 16-bit weight copies made once,
-instead of autocast casting every weight inside every step. The fused norms reduce in another order than RMSNorm, so
-the results are not bit-equal to the eager model's (fp32: ~1e-5 apart; 16-bit: as far from fp32 as autocast is).
+instead of autocast casting every weight inside every step. The joint q / k norm, RoPE by roll and the folded GQA
+reduce or round in other places than the eager model, so the results are not bit-equal to it (fp32: ~1e-5 apart;
+16-bit: as far from fp32 as autocast is).
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .blocks import Attention, RMSNorm
+from .blocks import Attention
 from .mtp import MTPLM, DraftHead, _pick
 
 
@@ -100,14 +101,6 @@ class StaticDecoder:
     def _lin(self, mod: nn.Linear, x: torch.Tensor) -> torch.Tensor:
         return F.linear(x.to(self.cd), self.lin_w[mod])
 
-    @staticmethod
-    def _norm(n: RMSNorm, x: torch.Tensor) -> torch.Tensor:
-        """RMSNorm.forward as one fused kernel. A 16-bit x is normalized in fp32, rounded to its dtype, then scaled by
-        the fp32 weight (two kernels): RMSNorm's rounding points under autocast."""
-        if x.dtype == n.weight.dtype:
-            return F.rms_norm(x, (x.shape[-1],), n.weight, n.eps)
-        return F.rms_norm(x, (x.shape[-1],), eps=n.eps) * n.weight
-
     def _qk_norm(self, a: Attention, qk: torch.Tensor) -> torch.Tensor:
         """q_norm on the H query heads and k_norm on the H_kv key heads of qk [B, T, H + H_kv, Dh], in one call."""
         return F.rms_norm(qk, (a.head_dim,), eps=a.q_norm.eps) * self.qk_w[a]
@@ -129,7 +122,7 @@ class StaticDecoder:
         a, (cos, sin, bias) = blk.attn, ctx
         B, T, C = x.shape
         H, Hkv, Dh = a.n_heads, a.n_kv_heads, a.head_dim
-        qkv = self._lin(a.qkv, self._norm(blk.norm1, x)).view(B, T, H + 2 * Hkv, Dh)
+        qkv = self._lin(a.qkv, blk.norm1(x)).view(B, T, H + 2 * Hkv, Dh)
         qk, v = qkv[:, :, : H + Hkv], qkv[:, :, H + Hkv :]
         if a.q_norm is not None:
             qk = self._qk_norm(a, qk)
@@ -141,7 +134,7 @@ class StaticDecoder:
         y = F.scaled_dot_product_attention(q, kv[0], kv[1], attn_mask=bias)
         y = y.reshape(B, Hkv, self.G, T, Dh).reshape(B, H, T, Dh).transpose(1, 2).reshape(B, T, C)
         x = x + self._lin(a.out, y)
-        h, mlp = self._norm(blk.norm2, x), blk.mlp
+        h, mlp = blk.norm2(x), blk.mlp
         return x + self._lin(mlp.w_down, F.silu(self._lin(mlp.w_gate, h)) * self._lin(mlp.w_up, h))
 
     def _trunk(self, ids: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
@@ -151,13 +144,13 @@ class StaticDecoder:
         return x
 
     def _main_logits(self, h: torch.Tensor) -> torch.Tensor:
-        return F.linear(self._norm(self.m.norm, h).to(self.cd), self.w_head)
+        return F.linear(self.m.norm(h).to(self.cd), self.w_head)
 
     def _module(self, k: int, pos: torch.Tensor) -> torch.Tensor:
         """h^k at positions pos from h^{k-1} there and tokens t_{pos+k}; writes H[k] and module k's cache."""
         m = self.mods[k - 1]
         e = self.m.tok_emb(self.toks.index_select(0, pos + k))[None]
-        x = self._lin(m.proj, torch.cat([self._norm(m.h_norm, self.H[k - 1].index_select(1, pos)), self._norm(m.e_norm, e)], -1))
+        x = self._lin(m.proj, torch.cat([m.h_norm(self.H[k - 1].index_select(1, pos)), m.e_norm(e)], -1))
         h = self._block(m.block, x, pos, self.kv_m[k - 1], self._ctx(pos))
         self.H[k].index_copy_(1, pos, h.to(self.H[k].dtype))
         return h
@@ -181,7 +174,7 @@ class StaticDecoder:
         self._module(k, (self.n + 1 - self.D - k + self.win[k - 1]).clamp_min(0))  # last D + k positions .. n
 
     def _draft(self, k: int):
-        h = self._norm(self.mods[k - 1].out_norm, self.H[k].index_select(1, self.n))
+        h = self.mods[k - 1].out_norm(self.H[k].index_select(1, self.n))
         tok, slot = self.head.pick(h, self.dseen, self.pen)
         self.toks.index_copy_(0, self.n + 1 + k, tok.view(1))
         self.dseen.index_fill_(0, slot.view(-1), True)
