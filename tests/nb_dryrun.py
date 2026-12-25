@@ -6,7 +6,7 @@ the trainer's and the bench's formats (tests/test_notebook.py checks the parser 
 import contextlib, glob, io, json, os, re, sys, tempfile, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
-from bench_mtp_decode import print_profile  # noqa: E402  (the fake --profile-step log is the real report)
+from bench_mtp_decode import PARTS, print_profile  # noqa: E402  (the fake --profile-step log is the real report)
 
 nb = json.load(open(sys.argv[1], encoding="utf-8"))
 cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
@@ -30,11 +30,12 @@ def fake_profile(ks):
             step.setdefault(n, {})[f"k={k}"] = v
         step.setdefault("step (one graph)", {})[f"k={k}"] = 0.98 * sum(pieces.values())
         step.setdefault("sum of pieces", {})[f"k={k}"] = sum(pieces.values())
-    parts = ["trunk (all blocks)", "matmuls", "attention (mask repeat + SDPA)", "GQA reshape copies", "RMSNorm", "RoPE",
-             "other (casts, residual, SwiGLU, KV writes)", "lm_head + penalty + argmax", "RMSNorm as F.rms_norm (fused?)"]
-    trunk = {n: {f"T={T}": 100.0 * (i + 1) + 20 * T for T in (1, 2, 3)} for i, n in enumerate(parts)}
+    trunk = {n: {f"T={T}": 100.0 * (i + 1) + 20 * T for T in (1, 2, 3)} for i, n in enumerate(PARTS)}
+    alt = {n: {f"T={T}": 700.0 for T in (1, 2, 3)} for n in ("SDPA forced math", "RMSNorm modules (before)")}
+    e2e = {"AR": {"prefill_ms": 12.0, "loop_ms": 440.0, "steps": 127.0, "accepted": 0.0},
+           **{f"k={k}": {"prefill_ms": 14.0, "loop_ms": 340.0, "steps": 80.0 - 15 * k, "accepted": 50.0 + 10 * k} for k in ks}}
     return {"timer": "CUDA graphs", "dtype": "float16", "reps": 30, "inner": 10, "S": 389, "reset_us": {"AR": 10.0},
-            "step": step, "trunk": trunk}
+            "step": step, "trunk": trunk, "alt": alt, "N": 128, "prompts": 15, "e2e": e2e}
 
 
 def fake_bench_json(cmd, log):

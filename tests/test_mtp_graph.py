@@ -4,7 +4,7 @@ import copy
 import pytest
 import torch
 
-from kaen.models.mtp import ar_greedy, speculative_greedy
+from kaen.models.mtp import MTPLM, ar_greedy, speculative_greedy
 from kaen.models.mtp_graph import StaticDecoder
 from test_mtp import V, D, draft_ids, needs_cuda, tiny, trained  # noqa: F401  (trained: fixture)
 
@@ -145,23 +145,52 @@ def test_cuda_graph_16bit_matches_autocast_eager(dtype, trained):
     assert sum(st["accepted"]) / len(st["accepted"]) > 2
 
 
+@needs_cuda
+@pytest.mark.parametrize("qk_norm", [False, True])
+def test_16bit_static_trunk_drifts_no_more_than_autocast(qk_norm):
+    """Fused norms and the shared RoPE / bias change fp16's rounding (no longer bit-equal to eager autocast), not its
+    size: the error to fp32 stays within 5% of autocast's on average (norms in fp16 would add ~13%, an fp16 residual
+    stream ~50%; the max is noisier)."""
+    torch.manual_seed(0)
+    m = MTPLM(512, 128, 4, 4, 2, max_seq_len=256, mtp_depth=1, qk_norm=qk_norm).cuda().eval()
+    with torch.no_grad():
+        m.tok_emb.weight.mul_(8)  # random init is too flat: give the logits a real spread
+    ids = torch.randint(1, 512, (100,), generator=torch.Generator().manual_seed(0)).cuda()
+    with torch.no_grad():
+        ref = m.lm_head(m.norm(m.trunk(ids[None])))
+        with torch.autocast("cuda", dtype=torch.float16):
+            ac = (m.lm_head(m.norm(m.trunk(ids[None]))).float() - ref).abs()
+        d = StaticDecoder(m, 8, dtype=torch.float16, cuda_graph=False, max_len=120)
+        dec = (d._main_logits(d._trunk(ids, torch.arange(100, device="cuda"))).float() - ref).abs()
+    assert dec.max() <= 1.25 * ac.max() and dec.mean() <= 1.05 * ac.mean(), (dec.max(), ac.max(), dec.mean(), ac.mean())
+
+
 @pytest.mark.parametrize("dev", ["cpu", pytest.param("cuda", marks=needs_cuda)])
 def test_profile_step_times_every_piece(dev, trained, capsys):
     """bench_mtp_decode --profile-step: every step piece of every draft_k and every trunk part at T = 1..3 gets a
-    time (on CUDA each piece captured and replayed as its own graph). The GQA reshapes copy at T > 1; at T = 1 they
-    are views on CPU, while CUDA's SDPA output layout makes the one back to [1, T, C] copy there too."""
-    from bench_mtp_decode import print_profile, profile_step
+    time (on CUDA each piece captured and replayed as its own graph), and the end-to-end decode its prefill and loop.
+    q's layout copy and y's copy back happen at T > 1; at T = 1 both are views on CPU (fp32), while on CUDA the fp16
+    cast and SDPA's output layout copy there too."""
+    from bench_mtp_decode import PARTS, print_profile, profile_step
     model = copy.deepcopy(tiny(2, qk_norm=True)).to(dev).eval()
-    prompt = torch.randint(1, V, (1, 9), generator=torch.Generator().manual_seed(0)).to(dev)
+    prompts = [torch.randint(1, V, (1, n), generator=torch.Generator().manual_seed(n)).to(dev) for n in (9, 5)]
     p = profile_step(model, 20, [1, 2], draft_ids("half", trained).to(dev), 1.3,
-                     torch.float16 if dev == "cuda" else None, prompt, 9 + 20 + 2 * 2 + 1, reps=2, inner=2)
+                     torch.float16 if dev == "cuda" else None, prompts, 9 + 20 + 2 * 2 + 1, reps=2, inner=2)
     assert set(p["step"]) == {"AR step", "begin", "window(1)", "draft(1)", "window(2)", "draft(2)", "verify",
                               "step (one graph)", "sum of pieces"}
     assert set(p["step"]["window(2)"]) == {"k=2"} and set(p["step"]["verify"]) == {"k=1", "k=2"}
-    assert all(set(d) == {"T=1", "T=2", "T=3"} for d in p["trunk"].values()) and len(p["trunk"]) == 9
-    copies = p["trunk"]["GQA reshape copies"]
+    assert list(p["trunk"]) == PARTS and all(set(d) == {"T=1", "T=2", "T=3"} for d in p["trunk"].values())
+    copies = p["trunk"]["q cast + GQA layout, y copy"]
     assert copies["T=2"] > 0 and copies["T=3"] > 0 and (dev == "cuda" or copies["T=1"] == 0)
-    assert all(torch.isfinite(torch.tensor(v)) for d in [*p["step"].values(), *p["trunk"].values()] for v in d.values())
+    alt = p["alt"]
+    assert len(alt) == 5 and alt["SDPA forced math"]["T=2"] > 0 and alt["RMSNorm modules (before)"]["T=1"] > 0
+    assert (alt["SDPA forced mem-efficient"]["T=1"] is None) == (dev == "cpu")  # no mem-efficient kernel on CPU
+    assert set(p["e2e"]) == {"AR", "k=1", "k=2"} and p["e2e"]["AR"]["steps"] == 19 and p["prompts"] == 2
+    assert all(r["prefill_ms"] > 0 and r["loop_ms"] > 0 and 0 < r["steps"] <= 19 for r in p["e2e"].values())
+    assert all(r["steps"] + r["accepted"] >= 19 for r in p["e2e"].values())  # each step commits accepted + 1 tokens
+    nums = [v for d in [*p["step"].values(), *p["trunk"].values(), *alt.values()] for v in d.values() if v is not None]
+    assert all(torch.isfinite(torch.tensor(nums)))
     print_profile(p, [1, 2])
     out = capsys.readouterr().out
-    assert "k=1: step - AR step" in out and "k=2: step - AR step" in out and "GQA copies" in out
+    assert "k=1: step - AR step" in out and "k=2: step - AR step" in out and "q cast + GQA layout" in out
+    assert "end to end, 2 prompts" in out and "k=2: loop step =" in out
