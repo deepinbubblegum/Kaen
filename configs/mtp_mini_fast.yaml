@@ -10,7 +10,6 @@ model:
   n_kv_heads: 2
   max_seq_len: 1024
   tie_weights: true
-  block_size: null
   mtp_depth: 2                  # MTP heads for t+2, t+3
   mtp_lambda: 0.3               # loss = main + 0.3 * mean(MTP losses)
   ce_chunk: 2048                # custom_chunked chunk / eval chunk (0 = plain CE)
@@ -49,6 +48,5 @@ train:
   eval_steps: []                # extra eval steps, e.g. [1780, 2090]
   save_steps: []                # extra weights-only ckpt_{step}.pt (also evaluated there; no resume)
   save_every: 0                 # rolling out_dir/ckpt.pt every N steps for --resume (0 = only at the end)
-  eval_batches: 20              # unused by MTPLM runs (they eval every val row); block-parallel and --draws only
   eval_vocab: 0                 # MTP runs: also val/mtp{k}_sl_* over the top-K train tokens (mtp_vocab wins)
   out_dir: checkpoints/mtp_mini_fast

@@ -1,4 +1,4 @@
-"""KV-cache for Kaen inference: a persistent Clean cache plus a per-block Active cache."""
+"""KV-cache for Kaen's eager decoders (kaen/models/mtp.py)."""
 from __future__ import annotations
 
 import torch
@@ -34,26 +34,3 @@ class KVCache:
         """Keep only the first n positions (drops rejected speculative tokens)."""
         self.layers = [None if kv is None else (kv[0][:, :, :n], kv[1][:, :, :n]) for kv in self.layers]
 
-
-class HybridKVCache:
-    """Clean cache = committed history tokens. Active cache = levels already decoded in the current block."""
-
-    def __init__(self, n_layers: int):
-        self.clean = KVCache(n_layers)
-        self.active = KVCache(n_layers)
-
-    @property
-    def n_clean(self) -> int:
-        return len(self.clean)
-
-    def past(self, layer: int, include_active: bool) -> KV | None:
-        parts = [kv for kv in (self.clean.get(layer), self.active.get(layer) if include_active else None)
-                 if kv is not None]
-        if not parts:
-            return None
-        if len(parts) == 1:
-            return parts[0]
-        return torch.cat([parts[0][0], parts[1][0]], 2), torch.cat([parts[0][1], parts[1][1]], 2)
-
-    def reset_active(self) -> None:
-        self.active.clear()

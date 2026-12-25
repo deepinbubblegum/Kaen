@@ -10,10 +10,9 @@ Static shapes:
   ([1, H_kv, G*T, Dh] against [1, H_kv, S, Dh]), which any SDPA backend runs (T4 has no Flash for enable_gqa).
 - Speculative step: MTP module k recomputes a fixed window of the last D + k positions every step (D = draft
   depth). That covers every position whose inputs changed since its last step (at most D + 1 new tokens, plus
-  the k - 1 positions that read drafts), so no data-dependent lengths are left. The verify forward always checks
-  D + 1 tokens; with dynamic depth the drafts not made are masked out of the acceptance.
-- Every count the host would need (position n, accepted a) lives on the device. Without dynamic depth the host
-  reads back only to see whether max_new is reached; with it, once per draft check.
+  the k - 1 positions that read drafts), so no data-dependent lengths are left. The verify forward checks D + 1 tokens.
+- Every count the host would need (position n, accepted a) lives on the device; the host reads back only to see
+  whether max_new is reached.
 
 Precision: dtype=None runs in the weights' dtype (fp32). dtype=fp16 / bf16 reproduces autocast's precision
 (16-bit linear / attention, fp32 residual stream and norms in the trunk) with 16-bit weight copies made once,
@@ -33,13 +32,12 @@ class StaticDecoder:
 
     speculative=False: plain AR, returns tokens [1, max_new] (= ar_greedy).
     speculative=True: self-speculative with the first draft_k MTP modules, returns (tokens, stats) like
-    speculative_greedy (stats: "accepted" and "drafted" per verify forward).
+    speculative_greedy (stats: "accepted" and "draft_tokens" per verify forward).
     cuda_graph: replay captured CUDA graphs (default: on CUDA); False runs the same static steps eagerly.
     """
 
     def __init__(self, model: MTPLM, max_new: int, *, speculative: bool = False, draft_k: int | None = None,
                  repetition_penalty: float = 1.0, draft_vocab: torch.Tensor | None = None,
-                 min_draft_prob: float | None = None, min_draft_margin: float | None = None,
                  dtype: torch.dtype | None = None, cuda_graph: bool | None = None, max_len: int | None = None):
         self.m, self.N, self.pen = model, max_new, repetition_penalty
         dev = self.dev = model.lm_head.weight.device
@@ -48,8 +46,6 @@ class StaticDecoder:
         self.mods = model.mtp[: len(model.mtp) if draft_k is None else draft_k] if speculative else []
         self.spec, self.D = speculative, len(self.mods)
         assert not speculative or self.D >= 1, "speculative decoding needs at least one MTP module"
-        self.stop = {"min_prob": min_draft_prob, "min_margin": min_draft_margin}
-        self.dynamic = speculative and self.D > 1 and (min_draft_prob is not None or min_draft_margin is not None)
         wdt = model.lm_head.weight.dtype
         self.cd = cd = dtype or wdt  # compute dtype of linear layers / attention / KV
         self.hdt = model.tok_emb.weight.dtype  # trunk residual stream
@@ -74,10 +70,9 @@ class StaticDecoder:
             self.seen_d = torch.zeros(self.head.K + 1, dtype=torch.bool, device=dev)
             self.dseen = torch.zeros_like(self.seen_d)
             self.win = [torch.arange(self.D + k, device=dev) for k in range(1, self.D + 1)]
-            self.arD1, self.arD = torch.arange(self.D + 1, device=dev), torch.arange(self.D, device=dev)
-            self.ctrl = L(2)  # [low-confidence flag, o]
+            self.arD1 = torch.arange(self.D + 1, device=dev)
             logs = max_new + self.D + 2  # every step commits >= 1 token (+ the warm-up steps before the first decode)
-            self.acc_log, self.nd_log, self.draft_log = L(logs), L(logs), L(logs, max(self.D, 1))
+            self.acc_log, self.draft_log = L(logs), L(logs, self.D)
         else:
             self.tok = L(1)
         self.w_head = self.lin_w[model.lm_head]
@@ -144,21 +139,18 @@ class StaticDecoder:
     def _begin(self):
         self.dseen.copy_(self.seen_d)
         self.dseen.index_fill_(0, self.head.slots(self.toks.index_select(0, self.n + 1)), True)
-        self.ctrl[1:].copy_(self.o)
 
     def _window(self, k: int):
         self._module(k, (self.n + 1 - self.D - k + self.win[k - 1]).clamp_min(0))  # last D + k positions .. n
 
-    def _draft(self, k: int, flag: bool):
+    def _draft(self, k: int):
         h = self.mods[k - 1].out_norm(self.H[k].index_select(1, self.n))
-        tok, slot, logits = self.head.pick(h, self.dseen, self.pen)
+        tok, slot = self.head.pick(h, self.dseen, self.pen)
         self.toks.index_copy_(0, self.n + 1 + k, tok.view(1))
         self.dseen.index_fill_(0, slot.view(-1), True)
-        if flag:
-            self.ctrl[:1].copy_(DraftHead.low_confidence_t(logits, **self.stop).view(1))
 
-    def _verify(self, nd: int):
-        """Check t_{n+1} and the drafts in one forward; the first nd drafts count. Commits on the device."""
+    def _verify(self):
+        """Check t_{n+1} and the drafts in one forward. Commits on the device."""
         D, V, K = self.D, self.V, self.head.K
         vpos = self.n + 1 + self.arD1
         v_in = self.toks.index_select(0, vpos)  # t_{n+1}, drafts
@@ -167,12 +159,11 @@ class StaticDecoder:
         onehot = torch.zeros(D + 1, V, dtype=torch.int32, device=self.dev).scatter_(1, v_in[:, None], 1)
         seen_j = self.seen | (onehot.cumsum(0) > 0)  # [D+1, V]: history of each checked position
         g = _pick(self._main_logits(hv)[0], seen_j, self.pen)  # main's choice for t_{n+2} .. t_{n+2+D}
-        a = ((g[:D] == v_in[1:]) & (self.arD < nd)).int().cumprod(0).sum().view(1)
+        a = (g[:D] == v_in[1:]).int().cumprod(0).sum().view(1)
         self.out.index_copy_(0, self.o + self.arD1, v_in)
         self.seen.copy_(seen_j.index_select(0, a)[0])
         self.seen_d.index_fill_(0, torch.where(self.arD1 <= a, self.head.slots(v_in), K), True)
         self.acc_log.index_copy_(0, self.s, a)
-        self.nd_log.index_fill_(0, self.s, nd)
         self.draft_log.index_copy_(0, self.s, v_in[None, 1:])
         p = g.index_select(0, a)
         self.o.add_(a + 1)
@@ -182,19 +173,11 @@ class StaticDecoder:
         self.out.index_copy_(0, self.o, p)
 
     def _segments(self) -> dict:
-        """Step pieces as segments (each one CUDA graph). Without dynamic depth one segment is the whole step."""
-        D = self.D
-        cont = lambda k, flag: [lambda: self._window(k), lambda: self._draft(k, flag)]  # noqa: E731
+        """The step's pieces, captured as one CUDA graph."""
         if not self.spec:
             return {"ar": [self._ar_step]}
-        if not self.dynamic:
-            return {"step": [self._begin] + [f for k in range(1, D + 1) for f in cont(k, False)] + [lambda: self._verify(D)]}
-        seg = {"cont1": [self._begin] + cont(1, True), "final": [lambda: self._verify(D)]}
-        for k in range(2, D + 1):
-            seg[f"cont{k}"] = cont(k, k < D)
-        for j in range(1, D):  # stop after draft j: the later modules still update their windows (cheap, no lm_head)
-            seg[f"stop{j}"] = [(lambda k=k: self._window(k)) for k in range(j + 1, D + 1)] + [lambda j=j: self._verify(j)]
-        return seg
+        draft = [f for k in range(1, self.D + 1) for f in (lambda k=k: self._window(k), lambda k=k: self._draft(k))]
+        return {"step": [self._begin, *draft, self._verify]}
 
     def _build(self):
         segs = self._segments()
@@ -250,26 +233,12 @@ class StaticDecoder:
                 for _ in range(self.N - 1):
                     self.graphs["ar"]()
                 return self.out[: self.N].clone()[None]
-            if not self.dynamic:
-                done = 1
-                while done < self.N:  # each step commits 1 .. D+1 tokens: read o back only when it may be done
-                    # ceil(left / (D+1)) steps cannot reach max_new before their last one starts
-                    for _ in range(-(-(self.N - done) // (self.D + 1))):
-                        self.graphs["step"]()
-                    done = int(self.o) + 1
-            else:
-                while True:
-                    self.graphs["cont1"]()
-                    low, o = self.ctrl.tolist()
-                    if o + 1 >= self.N:
-                        break
-                    k = 1
-                    while not low and k < self.D:
-                        k += 1
-                        self.graphs[f"cont{k}"]()
-                        low = bool(self.ctrl[0]) if k < self.D else False
-                    self.graphs["final" if k == self.D and not low else f"stop{k}"]()
+            done = 1
+            while done < self.N:  # each step commits 1 .. D+1 tokens: read o back only when it may be done
+                # ceil(left / (D+1)) steps cannot reach max_new before their last one starts
+                for _ in range(-(-(self.N - done) // (self.D + 1))):
+                    self.graphs["step"]()
+                done = int(self.o) + 1
             n = int(self.s)
-            acc, nd, drafts = (t[:n].tolist() for t in (self.acc_log, self.nd_log, self.draft_log))
-            stats = {"accepted": acc, "drafted": nd, "draft_tokens": [d[:j] for d, j in zip(drafts, nd)]}
+            stats = {"accepted": self.acc_log[:n].tolist(), "draft_tokens": self.draft_log[:n].tolist()}
             return self.out[: self.N].clone()[None], stats

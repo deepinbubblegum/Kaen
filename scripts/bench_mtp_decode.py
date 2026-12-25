@@ -6,18 +6,16 @@ Prompts: 3 fixed (Thai / English / Python) + --real random contexts (32..256 tok
 grouped by a rough script / code heuristic. Reports per prompt set: lossless (prompts whose speculative output
 equals AR, of n: all in fp32; under --amp-dtype fp16 a near-tie may flip a token), tokens committed per main
 forward (accepted drafts + 1; AR = 1), tok/s (batch 1, KV cache, median of --repeats) and distinct-4 (unique /
-total 4-grams of the output: near 1 = not looping), and drafts per verify forward (< k with dynamic depth).
+total 4-grams of the output: near 1 = not looping).
 
 Speculative variants: --draft-vocab K drafts from the K most frequent tokens of --train-bin only (FR-Spec style;
-verification keeps the full vocabulary); --stop sets dynamic draft depth (stop drafting after a draft whose top-1
-prob or top-1 - top-2 logit margin is below the rule). Every combination of --draft-k x --draft-vocab x --stop runs.
+verification keeps the full vocabulary). Every combination of --draft-k x --draft-vocab runs.
 
 --engine: eager (ar_greedy / speculative_greedy), static (StaticDecoder: static KV, fixed shapes, run eagerly) and
 graph (the same steps replayed as CUDA graphs). Each engine's speculative decoders are compared with that engine's
 own AR (lossless column, speed-up), so the speed-up is never one engine's spec against another engine's AR.
 
     python scripts/bench_mtp_decode.py --ckpt checkpoints/mtp_mini_1500/ckpt.pt --draft-k 1 2 3 [--amp-dtype fp16]
-    python scripts/bench_mtp_decode.py --ckpt ... --draft-k 2 --draft-vocab 0 8192 --stop none margin:2 prob:0.4
     python scripts/bench_mtp_decode.py --ckpt ... --engine eager graph --amp-dtype fp16 --draft-k 2 --draft-vocab 0 8192
 """
 from __future__ import annotations
@@ -31,7 +29,7 @@ import sys
 import time
 
 import torch
-from transformers import PreTrainedTokenizerFast
+from tokenizers import Tokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from kaen.models.mtp import MTPLM, ar_greedy, speculative_greedy  # noqa: E402
@@ -62,12 +60,6 @@ def kind_of(text: str) -> str:
     return "thai" if thai > 0.3 else "code" if code else "latin"
 
 
-def parse_stop(rule: str) -> dict:
-    """'none' | 'prob:P' | 'margin:M' | 'prob:P,margin:M' -> speculative_greedy keyword arguments."""
-    names = {"prob": "min_draft_prob", "margin": "min_draft_margin"}
-    return {} if rule == "none" else {names[k]: float(v) for k, v in (part.split(":") for part in rule.split(","))}
-
-
 def distinct4(ids: list[int]) -> float:
     grams = [tuple(ids[i : i + 4]) for i in range(len(ids) - 3)]
     return len(set(grams)) / max(len(grams), 1)
@@ -90,8 +82,6 @@ def main():
     ap.add_argument("--draft-vocab", type=int, nargs="+", default=[0],
                     help="draft shortlist sizes K: the K most frequent tokens of --train-bin (0 = full vocabulary)")
     ap.add_argument("--train-bin", default="data/train.bin", help="token counts for --draft-vocab (never val)")
-    ap.add_argument("--stop", nargs="+", default=["none"],
-                    help="dynamic draft depth: none | prob:P | margin:M | prob:P,margin:M (k >= 2 only)")
     ap.add_argument("--engine", nargs="+", default=["eager"], choices=["eager", "static", "graph"],
                     help="eager decoders, StaticDecoder run eagerly (static) or as CUDA graphs (graph, CUDA only)")
     ap.add_argument("--only", nargs="+", default=[],
@@ -102,10 +92,10 @@ def main():
     device = torch.device("cpu" if args.cpu or not torch.cuda.is_available() else "cuda")
     torch.backends.cuda.matmul.allow_tf32 = False  # plain fp32 so both decoders take the same greedy path
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-    model = MTPLM(**{k: v for k, v in ck["config"]["model"].items() if k != "block_size"})
+    model = MTPLM(**ck["config"]["model"])
     model.load_state_dict(ck["model"])
     model.to(device).eval()
-    tok = PreTrainedTokenizerFast.from_pretrained(args.tokenizer)
+    tok = Tokenizer.from_file(os.path.join(args.tokenizer, "tokenizer.json"))
     ks = [k for k in args.draft_k if 1 <= k <= len(model.mtp)]
     amp = autocast_dtype(args.amp_dtype, device)
     amp_ctx = torch.autocast(device.type, dtype=amp) if amp else contextlib.nullcontext()
@@ -114,7 +104,7 @@ def main():
           f"{N} new tokens, greedy, "
           f"repetition penalty {pen}, no EOS stop")
 
-    prompts = [(name, tok.encode(text, add_special_tokens=False)) for name, text in PROMPTS.items()]
+    prompts = [(name, tok.encode(text, add_special_tokens=False).ids) for name, text in PROMPTS.items()]
     if args.real:
         stream = torch.from_file(args.val_bin, size=os.path.getsize(args.val_bin) // 2, dtype=torch.int16).long()
         g = torch.Generator().manual_seed(0)
@@ -122,7 +112,7 @@ def main():
             L = int(torch.randint(32, 257, (1,), generator=g))
             s = int(torch.randint(0, len(stream) - L, (1,), generator=g))
             ctx = stream[s : s + L].tolist()
-            prompts.append(("real:" + kind_of(tok.decode(ctx[-48:])), ctx))
+            prompts.append(("real:" + kind_of(tok.decode(ctx[-48:], skip_special_tokens=False)), ctx))
     prompts = prompts[: args.prompts or None]
 
     counts = token_counts(args.train_bin, model.lm_head.out_features) if any(args.draft_vocab) else None
@@ -140,19 +130,18 @@ def main():
         pre = "" if e == "eager" else e + " "
         ar, static = pre + "AR", dict(dtype=amp, cuda_graph=e == "graph", max_len=S)
         sd = None if e == "eager" else StaticDecoder(model, N, repetition_penalty=pen, **static)
-        decoders[ar] = dict(ar=ar, engine=e, k=0, vocab=0, stop="none",
+        decoders[ar] = dict(ar=ar, engine=e, k=0, vocab=0,
                             fn=(lambda p: (ar_greedy(model, p, N, pen), None)) if sd is None else
                                (lambda p, sd=sd: (sd(p), None)))
         for k in ks:
             for K in args.draft_vocab:
-                for rule in args.stop if k > 1 else ["none"]:
-                    name = pre + f"k={k}" + (f" v{K}" if K else "") + ("" if rule == "none" else f" {rule}")
-                    if args.only and name not in args.only:
-                        continue
-                    kw = dict(draft_k=k, repetition_penalty=pen, draft_vocab=lists.get(K), **parse_stop(rule))
-                    fn = ((lambda p, kw=kw: speculative_greedy(model, p, N, **kw)) if e == "eager" else
-                          (lambda p, sd=StaticDecoder(model, N, speculative=True, **static, **kw): sd(p)))
-                    decoders[name] = dict(ar=ar, engine=e, k=k, vocab=K, stop=rule, fn=fn)
+                name = pre + f"k={k}" + (f" v{K}" if K else "")
+                if args.only and name not in args.only:
+                    continue
+                kw = dict(draft_k=k, repetition_penalty=pen, draft_vocab=lists.get(K))
+                fn = ((lambda p, kw=kw: speculative_greedy(model, p, N, **kw)) if e == "eager" else
+                      (lambda p, sd=StaticDecoder(model, N, speculative=True, **static, **kw): sd(p)))
+                decoders[name] = dict(ar=ar, engine=e, k=k, vocab=K, fn=fn)
     warm = torch.tensor([prompts[0][1]], device=device)
     with amp_ctx:  # also builds the static decoders' buffers and captures their graphs
         for d in decoders.values():
@@ -170,8 +159,7 @@ def main():
                 times.append(dt)
             refs.setdefault(d["ar"], out)  # this engine's AR output
             for key in ((set_name, dec), ("real:all", dec)) if set_name.startswith("real:") else ((set_name, dec),):
-                r = res.setdefault(key, {"n": 0, "time": 0.0, "acc": 0, "steps": 0, "drafted": 0, "early": 0,
-                                         "same": 0, "d4": 0.0})
+                r = res.setdefault(key, {"n": 0, "time": 0.0, "acc": 0, "steps": 0, "same": 0, "d4": 0.0})
                 r["n"] += 1
                 r["time"] += statistics.median(times)
                 r["d4"] += distinct4(out[0].tolist())
@@ -179,15 +167,12 @@ def main():
                 if st is not None:
                     r["acc"] += sum(st["accepted"])
                     r["steps"] += len(st["accepted"])
-                    r["drafted"] += sum(st["drafted"])
-                    r["early"] += sum(j < d["k"] for j in st["drafted"])  # verify steps cut short by --stop
         if set_name in PROMPTS:
             print(f"  {set_name}: " + repr(tok.decode(refs[next(iter(decoders))][0].tolist(),
                                                       skip_special_tokens=False)[:160]))
 
     w = max(map(len, decoders))
-    print(f"\n{'set':11} {'decoder':{w}} | {'n':>2} | distinct-4 | lossless | tokens/fwd | drafts/fwd | early stop | "
-          f"{'tok/s':>6} | speed-up")
+    print(f"\n{'set':11} {'decoder':{w}} | {'n':>2} | distinct-4 | lossless | tokens/fwd | {'tok/s':>6} | speed-up")
     sets = list(dict.fromkeys(s for s, _ in res))
     rows = []
     for set_name in [s for s in sets if s != "real:all"] + ["real:all"] * ("real:all" in sets):
@@ -195,15 +180,12 @@ def main():
             a, r = res[(set_name, d["ar"])], res[(set_name, dec)]
             tps, ar_tps = r["n"] * N / r["time"], a["n"] * N / a["time"]
             tau = 1 + r["acc"] / r["steps"] if r["steps"] else 1.0
-            dpf = r["drafted"] / r["steps"] if r["steps"] else 0.0
-            early = r["early"] / r["steps"] if r["steps"] and d["stop"] != "none" else None
             same = f"{r['same']}/{r['n']}"  # (no nested f-string: Python 3.11 on Kaggle)
-            early_s = "-" if early is None else f"{early:.1%}"
             print(f"{set_name:11} {dec:{w}} | {r['n']:2d} | {r['d4'] / r['n']:10.2f} | {same:>8} | "
-                  f"{tau:10.2f} | {dpf:10.2f} | {early_s:>10} | {tps:6.1f} | {tps / ar_tps:6.2f}x")
-            rows.append({"set": set_name, "decoder": dec, **{k: d[k] for k in ("engine", "k", "vocab", "stop")},
+                  f"{tau:10.2f} | {tps:6.1f} | {tps / ar_tps:6.2f}x")
+            rows.append({"set": set_name, "decoder": dec, **{k: d[k] for k in ("engine", "k", "vocab")},
                          "n": r["n"], "same": r["same"], "distinct4": r["d4"] / r["n"], "tok_fwd": tau,
-                         "drafts_fwd": dpf, "early_stop": early, "tok_s": tps, "speedup": tps / ar_tps})
+                         "tok_s": tps, "speedup": tps / ar_tps})
     if len(engines) > 1:
         last = [s for s in sets if s != "real:all"][-1] if "real:all" not in sets else "real:all"
         tps = {e: res[(last, ("" if e == "eager" else e + " ") + "AR")] for e in engines}

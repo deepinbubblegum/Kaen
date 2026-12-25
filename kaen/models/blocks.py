@@ -1,62 +1,11 @@
 """Shared Transformer building blocks: RMSNorm, RoPE, SwiGLU, GQA attention, TransformerBlock."""
 from __future__ import annotations
 
-import importlib.util
-import sys
-import warnings
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 KV = tuple[torch.Tensor, torch.Tensor]  # (k, v), each [B, H_kv, T, Dh], RoPE already applied to k
-
-try:
-    from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
-except ImportError:  # torch < 2.5
-    BlockMask = create_block_mask = flex_attention = None
-
-
-# ----------------------------------------------------------------------------- attention backends
-
-def flex_unavailable_reason() -> str | None:
-    """None if the fused flex_attention path can run here, else why not."""
-    if flex_attention is None:
-        return "torch.nn.attention.flex_attention not found (needs torch>=2.5)"
-    if sys.platform == "win32":
-        return "native Windows has no Triton"
-    if not torch.cuda.is_available():
-        return "no CUDA device"
-    if importlib.util.find_spec("triton") is None:
-        return "triton is not installed"
-    return None
-
-
-def resolve_attn_backend(requested: str) -> str:
-    if requested not in ("sdpa", "flex"):
-        raise ValueError(f"attn_backend must be 'sdpa' or 'flex', got {requested!r}")
-    if requested == "flex" and (why := flex_unavailable_reason()):
-        warnings.warn(f"attn_backend='flex' unavailable ({why}); falling back to 'sdpa'", stacklevel=2)
-        return "sdpa"
-    return requested
-
-
-_compiled_flex = None
-
-
-def _flex(q, k, v, block_mask, enable_gqa: bool):
-    """Compiled (fused Triton kernel) on CUDA; eager reference implementation elsewhere (tests)."""
-    global _compiled_flex
-    fn = flex_attention
-    if q.is_cuda:
-        if _compiled_flex is None:
-            _compiled_flex = torch.compile(flex_attention, dynamic=False)
-        fn = _compiled_flex
-    return fn(q, k, v, block_mask=block_mask, enable_gqa=enable_gqa)
-
-
-def flex_block_mask(mask_mod, seq_len: int, device, batch: int | None = None):
-    return create_block_mask(mask_mod, B=batch, H=None, Q_LEN=seq_len, KV_LEN=seq_len, device=device)
 
 
 class RMSNorm(nn.Module):
@@ -134,7 +83,7 @@ class Attention(nn.Module):
 
     def forward(self, x: torch.Tensor, attn_mask: torch.Tensor | None = None, is_causal: bool = False,
                 position_ids: torch.Tensor | None = None, past_kv: KV | None = None):
-        """attn_mask: bool [Tq, Tk] (True = may attend), Tk = past + Tq; or a flex BlockMask (no past_kv).
+        """attn_mask: bool [Tq, Tk] (True = may attend), Tk = past + Tq.
 
         Returns (output [B, T, C], new_kv) where new_kv holds only this call's keys/values.
         """
@@ -154,10 +103,6 @@ class Attention(nn.Module):
             k = torch.cat([past_kv[0].to(k.dtype), k], dim=2)
             v = torch.cat([past_kv[1].to(v.dtype), v], dim=2)
             assert not is_causal or attn_mask is not None, "is_causal with past_kv needs an explicit mask"
-        if BlockMask is not None and isinstance(attn_mask, BlockMask):
-            assert past_kv is None and (self.dropout == 0 or not self.training), "flex path: no past_kv/dropout"
-            y = _flex(q, k, v, attn_mask, enable_gqa=Hkv != H)
-            return self.out(y.transpose(1, 2).reshape(B, T, C)), new_kv
         if Hkv != H:
             k = k.repeat_interleave(H // Hkv, dim=1)
             v = v.repeat_interleave(H // Hkv, dim=1)

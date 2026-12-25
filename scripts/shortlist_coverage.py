@@ -13,7 +13,7 @@ import os
 import sys
 
 import torch
-from transformers import PreTrainedTokenizerFast
+from tokenizers import Tokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -32,12 +32,12 @@ def main():
     ap.add_argument("--row", type=int, default=257, help="val row length in tokens (seq_len + 1), as in training")
     args = ap.parse_args()
 
-    tok = PreTrainedTokenizerFast.from_pretrained(args.tokenizer)
+    tok = Tokenizer.from_file(os.path.join(args.tokenizer, "tokenizer.json"))
     V = len(tok)
     counts = token_counts(args.train_bin, V)
     val = torch.from_file(args.val_bin, size=os.path.getsize(args.val_bin) // 2, dtype=torch.int16).long() & 0xFFFF
     rows = val[: len(val) // args.row * args.row].view(-1, args.row)
-    kinds = [kind_of(tok.decode(r.tolist())) for r in rows]
+    kinds = [kind_of(tok.decode(r.tolist(), skip_special_tokens=False)) for r in rows]
     print(f"[coverage] ranked on {args.train_bin} ({int(counts.sum()):,} tokens, {int((counts > 0).sum()):,} of "
           f"{V:,} ids seen) | {args.val_bin}: {len(rows):,} rows of {args.row} = "
           + " | ".join(f"{k} {kinds.count(k)}" for k in KINDS[:3]))

@@ -1,23 +1,16 @@
-"""Baselines for Kaen Stage 2's token level, with the same trunk as Kaen-Mini.
-
-model.block_size: null -> AR baseline: plain causal next-token LM (each token sees all tokens before it);
-                          model.mtp_depth: D adds DeepSeek-V3 style sequential MTP heads (t+2 .. t+1+D,
-                          kaen/models/mtp.py), loss = main + model.mtp_lambda * mean(MTP losses).
-model.block_size: b    -> block-parallel LM: Kaen's token level without concepts; all b tokens of a block
-                          are predicted at once from the history before the block (b = 1 is AR again).
-Same data, tokenizer, width/depth, optimizer and tokens per step as configs/stage2_kaen_mini*.yaml, so the
-val loss / acc curve over b is the price of parallel prediction.
+"""Kaen's trainer: a causal LM (kaen/models/mtp.py MTPLM). model.mtp_depth: D adds DeepSeek-V3 style sequential
+MTP heads (t+2 .. t+1+D); loss = main + model.mtp_lambda * mean(MTP losses). mtp_depth 0 = plain AR baseline.
 
 Usage:
     python scripts/train_ar_baseline.py --config configs/ar_baseline_mini.yaml
     torchrun --standalone --nproc_per_node=2 scripts/train_ar_baseline.py --config configs/mtp_mini_kaggle_t4x2.yaml --resume
-    python scripts/train_ar_baseline.py --config configs/ar_baseline_mini.yaml --set model.block_size=8 train.out_dir=checkpoints/bp_mini_b8
-    python scripts/train_ar_baseline.py --config configs/mtp_mini.yaml
+    python scripts/train_ar_baseline.py --config configs/mtp_mini.yaml --set train.max_steps=200 train.out_dir=checkpoints/try
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -26,67 +19,122 @@ from contextlib import nullcontext
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-import torch.nn.functional as F
+import yaml
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from kaen.models import RMSNorm, TransformerBlock, build_hybrid_mask, build_layout  # noqa: E402
 from kaen.models.mtp import MTPLM  # noqa: E402
 from kaen.utils.amp import autocast_dtype  # noqa: E402
 from kaen.utils.shortlist import frequency_shortlist, token_counts  # noqa: E402
-from train_stage1 import BlockData, load_config, lr_lambda, make_optimizer, save_checkpoint, strip_prefix  # noqa: E402
 
 
-ARBaseline = MTPLM  # model.mtp_depth: 0 = plain causal LM; D > 0 adds D chained MTP modules
+def load_config(path: str, overrides: list[str]) -> dict:
+    """The yaml config with --set KEY=VALUE overrides (values parsed as yaml); unknown keys are an error."""
+    with open(path, encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    for item in overrides:
+        key, _, value = item.partition("=")
+        node = cfg
+        *parents, leaf = key.split(".")
+        for p in parents:
+            node = node[p]
+        if leaf not in node:
+            raise KeyError(f"unknown config key: {key}")
+        node[leaf] = yaml.safe_load(value)
+    return cfg
 
 
-class BlockParallelLM(nn.Module):
-    """Concept-free Kaen token level: clean causal stream + one query slot per token of each block.
+class BlockData:
+    """Rows of `row_len` tokens cut from a flat uint16 token file (data.train_bin / data.val_bin), or synthetic.
 
-    Slot j of block b attends to the clean tokens before block b (incl. the prefix) and to the other slots
-    of its block, at RoPE position prefix + b * block_size + j, and predicts token j of block b.
+    batch() reads the rows without replacement: each epoch is one shuffled order of every row (seeded by seed and
+    the epoch), so a 0.94-epoch run sees 94% of the rows once (random draws with replacement saw 61%). `pos` = rows
+    drawn so far over all ranks; resume sets it to the rows of the finished steps. DDP: every rank reads the same
+    world x batch_size rows and keeps slice `rank`, so a step trains on the rows one process draws with
+    batch_size x world. Eval reads `blocks` in file order.
     """
 
-    def __init__(self, vocab_size: int, d_model: int, n_layers: int, n_heads: int, n_kv_heads: int,
-                 block_size: int, max_seq_len: int = 1024, tie_weights: bool = True):
-        super().__init__()
-        self.block_size = block_size
-        self.tok_emb = nn.Embedding(vocab_size, d_model)
-        self.slot_emb = nn.Embedding(block_size, d_model)
-        self.layers = nn.ModuleList(TransformerBlock(d_model, n_heads, 0.0, max_seq_len, n_kv_heads)
-                                    for _ in range(n_layers))
-        self.norm = RMSNorm(d_model)
-        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
-        for m in self.modules():
-            if isinstance(m, (nn.Linear, nn.Embedding)):
-                nn.init.normal_(m.weight, std=0.02)
-        if tie_weights:
-            self.lm_head.weight = self.tok_emb.weight
-        self._masks: dict = {}
+    def __init__(self, cfg: dict, row_len: int, vocab_size: int, split: str, device: torch.device, seed: int):
+        self.device, self.seed = device, seed
+        self.rank, self.world, self.pos = 0, 1, 0
+        self._epoch, self._order = -1, None
+        if cfg.get("synthetic"):  # repeating motifs give learnable structure; pad id 0 is never generated
+            motifs = torch.randint(1, vocab_size, (64, row_len), generator=torch.Generator().manual_seed(seed))
+            pick = torch.Generator().manual_seed(seed + 1 + (split == "val"))
+            self.blocks = motifs[torch.randint(0, 64, (4096,), generator=pick)]
+            return
+        path = cfg["val_bin"] if split == "val" else cfg["train_bin"]
+        n = os.path.getsize(path) // 2
+        stream = torch.from_file(path, shared=False, size=n, dtype=torch.int16)  # uint16 ids: & 0xFFFF in batch()
+        self.blocks = stream[: (n // row_len) * row_len].view(-1, row_len)
+        print(f"[data] {split}: {len(self.blocks):,} blocks from {path}")
 
-    def logits(self, ids: torch.Tensor, prefix_len: int = 0) -> torch.Tensor:
-        """ids [B, prefix_len + N * block_size] -> logits [B, N * block_size, V] for the aligned tokens."""
-        B, T = ids.shape
-        bs = self.block_size
-        N = (T - prefix_len) // bs
-        assert prefix_len + N * bs == T
-        key = (N, prefix_len, str(ids.device))
-        if key not in self._masks:
-            layout = build_layout(N, [], bs, ids.device, prefix_len)  # no concept levels: slots = tokens
-            self._masks[key] = (build_hybrid_mask(layout), layout.position_ids)
-        mask, pos = self._masks[key]
-        slots = self.slot_emb.weight.repeat(N, 1).expand(B, -1, -1)
-        x = torch.cat([self.tok_emb(ids), slots.to(self.tok_emb.weight.dtype)], dim=1)
-        for blk in self.layers:
-            x = blk(x, attn_mask=mask, position_ids=pos)
-        return self.lm_head(self.norm(x[:, T:])).float()
+    def batch(self, batch_size: int) -> torch.Tensor:
+        """The next world x batch_size rows of the epoch order (this rank's slice): ids [batch_size, row_len]."""
+        need, N, idx = batch_size * self.world, len(self.blocks), []
+        while need:
+            epoch, i = divmod(self.pos, N)
+            if epoch != self._epoch:
+                g = torch.Generator().manual_seed(self.seed * 1000 + epoch)
+                self._epoch, self._order = epoch, torch.randperm(N, generator=g)
+            take = min(need, N - i)
+            idx.append(self._order[i : i + take])
+            self.pos, need = self.pos + take, need - take
+        idx = torch.cat(idx)[self.rank * batch_size : (self.rank + 1) * batch_size]
+        x = self.blocks[idx].to(torch.long) & 0xFFFF
+        return x.pin_memory().to(self.device, non_blocking=True) if self.device.type == "cuda" else x
 
-    def forward(self, ids: torch.Tensor, prefix_len: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
-        logits = self.logits(ids, prefix_len)
-        target = ids[:, prefix_len:]
-        loss = F.cross_entropy(logits.flatten(0, 1), target.flatten())
-        return loss, (logits.argmax(-1) == target).float().mean()
+
+def make_optimizer(model: torch.nn.Module, tc: dict) -> torch.optim.AdamW:
+    """AdamW with weight decay on matrices only. Params under `mtp.` (MTP heads) get their own groups, marked
+    "mtp" with their weight decay kept in "wd0", so AR-then-MTP can hold them still (set_mtp_phase)."""
+    split: dict = {}
+    for name, p in model.named_parameters():  # dedups tied weights
+        if p.requires_grad:
+            split.setdefault((name.startswith("mtp."), p.dim() >= 2), []).append(p)
+    groups = [{"params": split[key], "weight_decay": wd, "wd0": wd, "mtp": key[0]}
+              for key, wd in (((False, True), tc["weight_decay"]), ((False, False), 0.0),
+                              ((True, True), tc["weight_decay"]), ((True, False), 0.0)) if key in split]
+    # fused (one CUDA kernel for all params) needs every param on CUDA as a float; else the plain loop
+    params = [p for g in groups for p in g["params"]]
+    fused = bool(tc.get("fused_adamw", True)) and all(p.is_cuda and p.is_floating_point() for p in params)
+    return torch.optim.AdamW(groups, lr=tc["lr"], betas=tuple(tc["betas"]), fused=fused)
+
+
+def lr_lambda(tc: dict):
+    """LR multiplier: linear warmup, then cosine to min_lr (default), or with tc["schedule"] == "wsd": constant,
+    then a linear decay to min_lr over the last tc["decay_frac"] of the steps."""
+    warmup, total, floor = tc["warmup_steps"], tc["max_steps"], tc["min_lr"] / tc["lr"]
+    wsd = tc.get("schedule", "cosine") == "wsd"
+    assert tc.get("schedule", "cosine") in ("cosine", "wsd")
+    decay_start = total - round(tc.get("decay_frac", 0.2) * total)
+
+    def f(step: int) -> float:
+        if step < warmup:
+            return (step + 1) / warmup
+        if wsd:
+            return 1.0 - (1 - floor) * min(1.0, max(0, step - decay_start) / max(1, total - decay_start))
+        progress = min(1.0, (step - warmup) / max(1, total - warmup))
+        return floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * progress))
+
+    return f
+
+
+def strip_prefix(state: dict) -> dict:
+    """State dict without wrapper prefixes (DDP "module.", torch.compile "_orig_mod."): loads into the bare model."""
+    out = {}
+    for k, v in state.items():
+        while k.startswith(("module.", "_orig_mod.")):
+            k = k.split(".", 1)[1]
+        out[k] = v
+    return out
+
+
+def save_checkpoint(path: str, model, opt, sched, step: int, cfg: dict, **extra):
+    tmp = path + ".tmp"
+    torch.save({"model": strip_prefix(model.state_dict()), "optimizer": opt.state_dict(),
+                "scheduler": sched.state_dict(), "step": step, "config": cfg, **extra}, tmp)
+    os.replace(tmp, path)  # atomic: a crash mid-save never corrupts the previous checkpoint
 
 
 def set_mtp_phase(model: nn.Module, opt: torch.optim.Optimizer, active: bool) -> None:
@@ -114,42 +162,28 @@ def ddp_setup() -> tuple[int, int, int]:
     return rank, world, local
 
 
-def run_batch(model: nn.Module, data: BlockData, batch_size: int):
-    """(loss, acc) on one batch. Block-parallel rows hold one extra block; keep a random 0..b-1 token prefix."""
-    ids = data.batch(batch_size)
-    if not isinstance(model, BlockParallelLM):
-        return model(ids)
-    p = int(torch.randint(0, model.block_size, (1,), generator=data.gen))
-    return model(ids[:, model.block_size - p :], prefix_len=p)
-
-
 @torch.no_grad()
 def evaluate(model: nn.Module, data: BlockData, tc: dict, amp) -> dict:
     """val/loss, val/acc = main next-token head (comparable across runs); val/mtp{k}_* = MTP head k (t+k+1).
 
-    MTPLM: every val row in file order, so two evals of one model agree (random draws of 640 rows moved one
-    model's loss by up to 0.16); under DDP each rank takes every world-th batch and the sums are all-reduced, so
-    every rank gets the single-process numbers. Block-parallel LM: tc["eval_batches"] random batches with random
-    prefixes (single process only)."""
+    Every val row in file order, so two evals of one model agree (random draws of 640 rows moved one model's loss
+    by up to 0.16); under DDP each rank takes every world-th batch and the sums are all-reduced, so every rank gets
+    the single-process numbers."""
     model.eval()
     world = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
-    if isinstance(model, BlockParallelLM):
-        batches = [None] * tc["eval_batches"]
-    else:
-        rows, bs = data.blocks.to(torch.long) & 0xFFFF, tc["batch_size"]  # int16 on disk
-        batches = [rows[i : i + bs] for i in range(0, len(rows), bs)][dist.get_rank() if world > 1 else 0 :: world]
-        assert batches, "fewer val batches than ranks"
+    rows, bs = data.blocks.to(torch.long) & 0xFFFF, tc["batch_size"]  # int16 on disk
+    batches = [rows[i : i + bs] for i in range(0, len(rows), bs)][dist.get_rank() if world > 1 else 0 :: world]
+    assert batches, "fewer val batches than ranks"
     sums: dict = {}
     for ids in batches:
         with amp():
-            l, a = run_batch(model, data, tc["batch_size"]) if ids is None else model(ids.to(data.device))
-        w = 1 if ids is None else len(ids)  # weight by rows: every row has the same positions per head
-        for name, (pl, pa) in (getattr(model, "last", None) or {"main": (l, a)}).items():
+            model(ids.to(data.device))
+        for name, (pl, pa) in model.last.items():  # weight by rows: every row has the same positions per head
             pre = "val/" if name == "main" else f"val/{name}_"
-            sums[pre + "loss"] = sums.get(pre + "loss", 0.0) + pl.item() * w
-            sums[pre + "acc"] = sums.get(pre + "acc", 0.0) + pa.item() * w
+            sums[pre + "loss"] = sums.get(pre + "loss", 0.0) + pl.item() * len(ids)
+            sums[pre + "acc"] = sums.get(pre + "acc", 0.0) + pa.item() * len(ids)
     model.train()
-    n = len(batches) if batches[0] is None else sum(len(ids) for ids in batches)
+    n = sum(len(ids) for ids in batches)
     if world > 1:
         keys = sorted(sums)  # same heads on every rank
         t = torch.tensor([sums[k] for k in keys] + [n], dtype=torch.float64, device=data.device)
@@ -184,15 +218,15 @@ def main():
         print("[amp] WARNING: bf16 is emulated on this GPU (slow); amp_dtype auto / fp16 uses fp16 + GradScaler")
     torch.backends.cuda.matmul.allow_tf32 = True
 
-    bs = mc.pop("block_size", None)
-    assert not bs or world == 1, "DDP supports MTPLM only (block_size: null)"
-    model = (BlockParallelLM(**mc, block_size=bs) if bs else ARBaseline(**mc)).to(device)
+    model = MTPLM(**mc).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     depth = mc.get("mtp_depth", 0)
-    kind = f"block-parallel LM (block_size {bs})" if bs else f"AR + MTP depth {depth}" if depth else "AR baseline"
+    kind = f"AR + MTP depth {depth}" if depth else "AR baseline"
     amp_desc = {None: "fp32", torch.bfloat16: "bf16", torch.float16: "fp16 + GradScaler"}[amp_dtype]
     print(f"[model] {kind} {n_params / 1e6:.2f}M params | device={device} x {world} rank(s) | amp={amp_desc}")
     K = mc.get("mtp_vocab", 0) or tc.get("eval_vocab", 0)
+    assert not (mc.get("mtp_vocab") and tc.get("eval_vocab")) or mc["mtp_vocab"] == tc["eval_vocab"], \
+        "model.mtp_vocab and train.eval_vocab differ: the model holds one shortlist (set them equal, or one to 0)"
     if depth and K:  # the same top-K bench_mtp_decode.py --draft-vocab K drafts from (same train.bin, same function)
         counts = token_counts(cfg["data"]["train_bin"], mc["vocab_size"])
         top = frequency_shortlist(counts, K)
@@ -214,6 +248,8 @@ def main():
     step0, train_time = 0, 0.0  # train_time: training wall-clock so far, eval / saving excluded
     if args.resume and os.path.exists(ckpt_path):  # every rank reads it: each one steps its own optimizer copy
         ck = torch.load(ckpt_path, map_location=device, weights_only=False)
+        if "optimizer" not in ck or ck["config"]["model"] != mc:  # else: 0 steps or old weights under new settings
+            raise SystemExit(f"[resume] {ckpt_path} is weights-only or has another model config: use a new train.out_dir")
         model.load_state_dict(strip_prefix(ck["model"]))
         opt.load_state_dict(ck["optimizer"])
         sched.load_state_dict(ck["scheduler"])
@@ -230,16 +266,14 @@ def main():
         ddp = DDP(model, device_ids=[device.index] if device.type == "cuda" else None, find_unused_parameters=unused)
     fwd = ddp or model  # evaluate() always runs the bare eager model (no extra compiled graphs, no DDP hooks)
     if tc.get("compile"):
-        assert not bs, "train.compile supports MTPLM only (run_batch dispatches on the model class)"
         fwd = torch.compile(fwd, mode=tc.get("compile_mode", "default"))
-    # AR: seq_len + 1 tokens per row (seq_len next-token targets). Block-parallel: one extra block for the prefix.
-    assert not bs or tc["seq_len"] % bs == 0, "seq_len must be a multiple of block_size"
-    row = tc["seq_len"] + (bs or 1)
-    train_data = BlockData(cfg["data"], row, mc["vocab_size"], "train", device, tc["seed"], step0)
+    accum = tc.get("grad_accum", 1)  # per rank: batch_size rows per forward, accum forwards per optimizer step
+    row = tc["seq_len"] + 1  # seq_len next-token targets per row
+    train_data = BlockData(cfg["data"], row, mc["vocab_size"], "train", device, tc["seed"])
     train_data.rank, train_data.world = rank, world
+    train_data.pos = step0 * tc["batch_size"] * accum * world  # resume: continue the epoch order where it stopped
     val_data = BlockData(cfg["data"], row, mc["vocab_size"], "val", device, tc["seed"])
     metrics_file = open(os.path.join(tc["out_dir"], "metrics.jsonl") if rank == 0 else os.devnull, "a", encoding="utf-8")
-    accum = tc.get("grad_accum", 1)  # per rank: batch_size rows per forward, accum forwards per optimizer step
     tok_step = tc["batch_size"] * accum * world * tc["seq_len"]
     print(f"[train] {tok_step:,} tokens/step = {tc['batch_size']} rows x {accum} accum x {world} rank(s) "
           f"x {tc['seq_len']} tokens")
@@ -252,7 +286,7 @@ def main():
     eval_steps = set(tc.get("eval_steps") or [])  # extra eval points on top of every eval_every steps
     save_steps = set(tc.get("save_steps") or [])  # extra weights-only ckpt_{step}.pt (taken at an eval, untimed)
     save_every = tc.get("save_every") or 0  # rolling <out_dir>/ckpt.pt for --resume (0 = only at the end)
-    marks, skipped = {}, 0
+    marks, skipped, paused = {}, 0, 0.0  # paused: eval / save time inside the timed steps W..N-1
 
     def save(path: str, step: int, weights_only: bool = False):
         if weights_only:  # for eval / decoding only: no optimizer state (about 1/3 of the size), cannot resume
@@ -273,7 +307,7 @@ def main():
                 torch.compiler.cudagraph_mark_step_begin()  # reduce-overhead: a new step may reuse graph outputs
             with ddp.no_sync() if ddp is not None and i < accum - 1 else nullcontext():  # all-reduce once a step
                 with amp():
-                    l, a = run_batch(fwd, train_data, tc["batch_size"])
+                    l, a = fwd(train_data.batch(tc["batch_size"]))
                 scaler.scale(l / accum).backward()
             loss, acc = loss + l.detach() / accum, acc + a.detach() / accum
         scaler.unscale_(opt)  # clip the true gradients (no-op without fp16)
@@ -305,7 +339,8 @@ def main():
         do_save = rank == 0 and save_every and step % save_every == 0 and step < N  # the last save is below
         if do_eval or do_save:
             sync()
-            train_time += time.time() - t_train
+            t_pause = time.time()
+            train_time += t_pause - t_train
             if do_eval:
                 t_eval = time.time()
                 m = evaluate(model, val_data, tc, amp)
@@ -325,9 +360,12 @@ def main():
                 save(ckpt_path, step)
                 print(f"  saved {ckpt_path} (step {step})")
             t_train = time.time()
+            if W <= step < N:  # marks[W] is taken before step W's eval, marks[N] before step N's
+                paused += t_train - t_pause
     if W > step0:
-        print(f"[time] step {first} (compile + warmup) {marks[first] - t_start:.1f}s | steady {(marks[N] - marks[W]) / (N - W):.3f} "
-              f"s/step over steps {W + 1}..{N} | {tok_step * (N - W) / (marks[N] - marks[W]):,.0f} tok/s")
+        steady = marks[N] - marks[W] - paused  # eval / save time excluded, as from train_time
+        print(f"[time] step {first} (compile + warmup) {marks[first] - t_start:.1f}s | steady {steady / (N - W):.3f} "
+              f"s/step over steps {W + 1}..{N} | {tok_step * (N - W) / steady:,.0f} tok/s")
     print(f"[time] training wall-clock (eval excluded) {train_time:.1f}s for steps {first}..{N}")
     if scaler.is_enabled():
         print(f"[amp] fp16 GradScaler: {skipped} of {N - step0} steps skipped (inf/NaN gradients), "

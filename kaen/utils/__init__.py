@@ -1,3 +1,3 @@
-from .kv_cache import HybridKVCache, KVCache
+from .kv_cache import KVCache
 
-__all__ = ["HybridKVCache", "KVCache"]
+__all__ = ["KVCache"]

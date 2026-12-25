@@ -1,0 +1,246 @@
+"""Dry run of every PHASE of notebooks/kaen_mtp_kaggle.ipynb with a fake run() that writes logs / bench JSON in
+the trainer's and the bench's formats (tests/test_notebook.py checks the parser against a real trainer log).
+
+    python tests/nb_dryrun.py notebooks/kaen_mtp_kaggle.ipynb   # prints DRY RUN OK; tests/test_notebook.py runs it
+"""
+import glob, json, os, re, sys, tempfile, time
+
+nb = json.load(open(sys.argv[1], encoding="utf-8"))
+cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+settings, setup, _env, phase_cell = cells
+helpers = setup[setup.index('CFG = "configs'):]
+OUT = tempfile.mkdtemp().replace("\\", "/")
+FAIL_GRAPH, CMDS, FAIL = set(), [], set()  # FAIL: "liger" (not installable) / "compile" (Inductor crashes)  # amp dtypes whose CUDA graph smoke test crashes; every command run
+
+
+def arg(cmd, flag):
+    i = cmd.index(flag) + 1
+    return cmd[i: next((j for j in range(i, len(cmd)) if cmd[j].startswith("--")), len(cmd))]
+
+
+def fake_bench_json(cmd, log):
+    engines, vocab = arg(cmd, "--engine"), [int(v) for v in arg(cmd, "--draft-vocab")]
+    ks = [int(k) for k in arg(cmd, "--draft-k")]
+    amp, real = arg(cmd, "--amp-dtype")[0], int(arg(cmd, "--real")[0])
+    if "graph" in engines and amp in FAIL_GRAPH:
+        open(log, "w").write("[bench] ...\nRuntimeError: CUDA error: operation not permitted when stream is capturing\n")
+        return False
+    N = {"real:thai": 15, "real:latin": 24, "real:code": 9, "real:all": 48, "thai": 1}
+    sets = ["thai"] if real == 0 else ["thai", "english", "python", "real:thai", "real:latin", "real:code", "real:all"]
+    rows = []
+    for e in engines:
+        pre, base = ("" if e == "eager" else e + " "), {"eager": 150.0, "static": 140.0, "graph": 600.0}[e]
+        for st in sets:
+            n = N.get(st, 1)
+            rows.append(dict(set=st, decoder=pre + "AR", engine=e, k=0, vocab=0, n=n, same=n,
+                             distinct4=0.8, tok_fwd=1.0, tok_s=base, speedup=1.0))
+            for k, K in [(k, K) for k in ks for K in vocab]:
+                tau = 1.9 - 0.3 * (k == 1) - 0.1 * (K == 4096) - 0.15 * (st == "real:thai" and K > 0)
+                sp = tau * (0.75 if not K else 0.9)
+                same = n - (amp == "fp16" and st == "real:all")
+                name = pre + f"k={k}" + (f" v{K}" if K else "")
+                if "--only" in cmd and name not in arg(cmd, "--only"):
+                    continue
+                rows.append(dict(set=st, decoder=name, engine=e, k=k, vocab=K, n=n,
+                                 same=same, distinct4=0.8, tok_fwd=tau, tok_s=base * sp, speedup=sp))
+    json.dump({"rows": rows}, open(arg(cmd, "--json")[0], "w"))
+    open(log, "w").write("[bench] ok\n")
+    return True
+
+
+def fake_run(cmd, log, gpus="0", timeout=900):
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    name = os.path.basename(log)[:-4]
+    lines = []
+    CMDS.append((name, cmd))
+    if "--json" in cmd:
+        return fake_bench_json(cmd, log)
+    if any("train_ar_baseline.py" in c for c in cmd):
+        kv = dict(c.split("=", 1) for c in cmd if "=" in c and not c.startswith("--"))
+        steps, seed, out = int(kv["train.max_steps"]), int(kv["train.seed"]), kv["train.out_dir"]
+        ar = kv.get("model.mtp_depth") == "0"
+        ddp = "torch.distributed.run" in cmd
+        s = 0.132 if ddp else 0.119 if ar else 0.199
+        comp, lig = kv.get("train.compile") == "true", kv.get("model.ce_backend") == "liger"
+        if comp and "compile" in FAIL:
+            open(log, "w").write("torch._inductor.exc.InductorError: RuntimeError: Triton: sm_75 unsupported\n")
+            return False
+        s *= (0.8 if comp else 1) * (0.9 if lig else 1)
+        base = (4.70 if ar else 4.66) + (seed - 1337) * 0.004 - 0.05 * (steps > 4500)
+        os.makedirs(out, exist_ok=True)
+        ev_steps = sorted({x for x in range(1500, steps + 1, 1500)} | {steps} |
+                          {int(x) for x in re.findall(r"\d+", kv.get("train.eval_steps", "[3600]")) if int(x) <= steps})
+        with open(f"{out}/metrics.jsonl", "w") as m:
+            for st in range(10, steps + 1, 10):
+                lines.append(f"step {st:6d} | loss {9 - st / steps:.4f} | acc 0.100 | gnorm "
+                             f"{'inf' if st == 10 else '1.20'} | lr 1.50e-03 | scale 65536 | 1.0s | peak 1.0/1.3G\n")
+            for st in ev_steps:
+                loss = base + 0.5 * (1 - st / steps)
+                rec = {"step": st, "train_time": st * s, "val/loss": loss, "val/acc": 0.29}
+                if not ar:
+                    rec.update({"val/mtp1_loss": loss + 0.1, "val/mtp1_acc": 0.28, "val/mtp2_loss": loss + 0.07,
+                                "val/mtp2_acc": 0.29})
+                    if kv.get("train.eval_vocab", "0") != "0" or kv.get("model.mtp_vocab", "0") != "0":
+                        rec.update({"val/mtp1_sl_loss": loss - 0.3, "val/mtp1_sl_acc": 0.331})
+                m.write(json.dumps(rec) + "\n")
+                lines.append(f"  eval | loss {loss:.4f} | acc 0.290 | train time {st * s:.1f}s | eval 9.5s\n")
+        lines += [f"[time] step 1 (compile + warmup) {60.0 if comp else 3.0}s | steady {s:.3f} s/step over steps 11..{steps} | "
+                  f"{8192 / s:,.0f} tok/s\n",
+                  f"[time] training wall-clock (eval excluded) {steps * s:.1f}s for steps 1..{steps}\n",
+                  f"[amp] fp16 GradScaler: 1 of {steps} steps skipped (inf/NaN gradients), final scale 32768\n",
+                  "[mem] peak per GPU (allocated/reserved): " + ("1.6/2.0G, 1.6/2.0G" if ddp else "2.10/2.75G") + "\n"]
+        open(f"{out}/ckpt.pt", "w").write("x")
+    elif "pytest" in cmd:
+        lines = ["....\n", "3 skipped in 1.0s\n" if "liger" in FAIL and any("compiled_training_step" in c for c in cmd)
+                 else "9 passed in 4.0s\n"]
+    elif any("bench_mtp_decode.py" in c for c in cmd):
+        sp = 1.21 if "fp16" in cmd else 1.17
+        lines = ["[bench] ...\n", "\nset         decoder | n | distinct-4 | lossless | tokens/fwd |  tok/s | speed-up\n",
+                 "real:all    AR      | 24 |       0.80 |    24/24 |       1.00 |  300.0 |   1.00x\n",
+                 f"real:all    k=1     | 24 |       0.80 |    24/24 |       1.60 |  330.0 |   {sp - 0.05:.2f}x\n",
+                 f"real:all    k=2     | 24 |       0.80 |    {'23' if 'fp16' in cmd else '24'}/24 |       1.96 |  350.0 |   {sp:.2f}x\n"]
+    else:
+        lines = ["agreement ok\n"]
+    with open(log, "w") as f:
+        f.writelines(lines)
+    return True
+
+
+class FakeTorch:  # DEV strips the optimizer state from the final ckpt.pt (the fake trainer writes "x")
+    load = staticmethod(lambda f, **kw: {"model": 1, "optimizer": 2, "scheduler": 3, "scaler": 4, "step": 1500, "config": 5})
+    save = staticmethod(lambda obj, f: json.dump(sorted(obj), open(f, "w")))
+
+
+class FakeSubprocess:  # pip / version probe of P2s: never touch this machine's environment
+    @staticmethod
+    def run(cmd, **kw):
+        CMDS.append(("subprocess", cmd))
+        bad = "liger" in FAIL
+        out = "" if "pip" in cmd or bad else "0.6.4\n"
+        return type("R", (), {"returncode": int(bad), "stdout": out, "stderr": "ERROR: no liger" if bad else ""})()
+
+
+def phase(name, extra=""):
+    ns = {}
+    exec(re.sub(r'^PHASE = "\w+"', f'PHASE = "{name}"', settings, flags=re.M) + "\n" + extra, ns)
+    assert ns["PHASE"] == name
+    exec("import glob, hashlib, importlib.util, json, math, os, re, shutil, signal, statistics, subprocess, sys, "
+         "threading, time\nT_START = time.time()\n", ns)
+    ns.update(OUT=OUT, CKPT=f"{OUT}/checkpoints/{name}", LOGS=f"{OUT}/logs/{name}", COMMIT="abc1234",
+              TRAIN_BIN="/x/train.bin", VAL_BIN="/x/val.bin", OUT_DTYPE=True)
+    exec(helpers, ns)
+    ns["run"] = fake_run
+    ns["subprocess"] = FakeSubprocess
+    ns["torch"] = FakeTorch
+    exec(phase_cell, ns)
+    return json.load(open(f"{OUT}/results_{name}.json"))
+
+
+r0 = phase("P0")
+assert all(r0["gates"].values()), r0["gates"]
+b = r0["block"]
+assert b["N_ET"] == 7525 and b["S_AR"] == 0.119 and b["T_EVAL"] == 9.5, b
+assert not [f for f in os.listdir(f"{OUT}/checkpoints/P0/mtp_probe") if f.endswith(".pt")]
+paste = f"R_RATIO = {b['R_RATIO']}\nN_ET = {b['N_ET']}\nS_AR, S_MTP, T_EVAL = {b['S_AR']}, {b['S_MTP']}, {b['T_EVAL']}\n"
+print("\n================ P1 with the pasted block ================")
+r1 = phase("P1")
+assert r1["verdict"].startswith("A:"), r1["verdict"]
+assert abs(r1["d_tok"] - (-0.04)) < 1e-9 and r1["lossless"] and r1["speedup"] == 1.21, r1
+assert abs(r1["time_ratio"] - 1.0) < 0.01, r1["time_ratio"]
+assert r1["commit"] == "abc1234"
+
+for d in ("mtp_s1338", "mtp_s1337", "ar_s1337"):  # P1's output added as input: the first seed's MTP run is picked
+    os.makedirs(f"{OUT}/input/p1-notebook/checkpoints/P1/{d}")
+    open(f"{OUT}/input/p1-notebook/checkpoints/P1/{d}/ckpt.pt", "w").write("x")
+print("\n================ P2a, graphs work ================")
+r2 = phase("P2a", f'P2A_CKPT = "{OUT}/input"')
+assert r2["ckpt"].replace("\\", "/").endswith("/P1/mtp_s1337/ckpt.pt") and r2["engine"] == "graph", r2
+assert r2["ok"] and r2["graph_error"] is None and r2["best"]["decoder"] == "graph k=2 v8192", r2["best"]
+eng = dict(CMDS)
+assert arg(eng["smoke"], "--engine") == ["graph"] and arg(eng["decode"], "--engine") == ["eager", "graph"]
+assert arg(eng["decode"], "--amp-dtype") == ["fp16"] and arg(eng["decode"], "--real") == ["40"]
+want = ["AR", "k=2", "graph AR", "graph k=1", "graph k=1 v4096", "graph k=1 v8192", "graph k=2", "graph k=2 v4096",
+        "graph k=2 v8192"]  # no margin:2 (dynamic depth dropped after P2a / P2c_fast)
+assert list(r2["rows"]["real:all"]) == want, list(r2["rows"]["real:all"])
+r = phase("P2a", f'P2A_CKPT = "{OUT}/input"\nSEEDS = [1338, 1337]')  # SEEDS[0] wins over the lowest seed
+assert r["ckpt"].replace("\\", "/").endswith("/P1/mtp_s1338/ckpt.pt"), r["ckpt"]
+print("\n================ P2a, graphs crash, explicit ckpt file ================")
+FAIL_GRAPH.add("fp16")
+CMDS.clear()
+ck = f"{OUT}/input/p1-notebook/checkpoints/P1/mtp_s1338/ckpt.pt"
+r3 = phase("P2a", f'P2A_CKPT = "{ck}"')
+assert r3["ckpt"] == ck and r3["engine"] == "static" and "operation not permitted" in r3["graph_error"], r3
+assert arg(dict(CMDS)["decode"], "--engine") == ["eager", "static"] and r3["best"]["decoder"].startswith("static ")
+FAIL_GRAPH.clear()
+print("\n================ P2a, no checkpoint ================")
+try:
+    phase("P2a", f'P2A_CKPT = "{OUT}/nowhere"')
+    raise SystemExit("expected an AssertionError")
+except AssertionError as e:
+    assert "Add Input" in str(e), e
+print("\n================ P2c_fast ================")
+CMDS.clear()
+r4 = phase("P2c_fast")
+cmds = dict(CMDS)
+assert all("configs/mtp_v2b_kaggle_t4x2.yaml" in cmds[n] for n in ("v2b_ar_s1337", "v2b_mtp_s1337"))
+assert "model.mtp_depth=0" in cmds["v2b_ar_s1337"] and "model.mtp_depth=0" not in cmds["v2b_mtp_s1337"]
+assert arg(cmds["v2b_decode"], "--ckpt")[0].endswith("/checkpoints/P2c_fast/v2b_mtp_s1337/ckpt.pt")
+assert abs(r4["d_tok"] - (-0.04)) < 1e-9 and r4["decode"]["engine"] == "graph" and all(r4["status"].values()), r4
+print("\n================ P2s ================")
+CMDS.clear()
+r5 = phase("P2s")
+assert r5["liger"] == "0.6.4" and r5["checked"] and all(r5["status"].values()), r5["status"]
+assert r5["best"]["ar"]["variant"] == "compile_liger" and abs(r5["best"]["ar"]["speedup"] - 1 / 0.72) < 0.01, r5["best"]
+assert r5["best"]["mtp"]["set"] == ["model.ce_backend=liger", "train.compile=true"], r5["best"]
+cmds = {n: c for n, c in CMDS if n != "subprocess"}
+assert "model.ce_backend=custom_chunked" in cmds["ar_base"] and "train.compile=true" not in cmds["ar_base"]
+assert "model.mtp_depth=0" in cmds["ar_compile"] and "model.mtp_depth=0" not in cmds["mtp_compile"]
+assert all(any("--no-deps" in c for c in cmd) for n, cmd in CMDS if n == "subprocess" and "pip" in cmd)
+assert not glob.glob(f"{OUT}/checkpoints/P2s/*/ckpt*.pt")
+print("\n================ P2s, compile crashes ================")
+FAIL.add("compile")
+r6 = phase("P2s")
+assert not r6["status"]["ar_compile"] and not r6["status"]["mtp_compile_liger"] and r6["status"]["mtp_liger"], r6["status"]
+assert r6["best"]["ar"]["variant"] == "liger" and r6["best"]["mtp"]["variant"] == "liger", r6["best"]
+print("\n================ P2s, no liger ================")
+FAIL.clear(); FAIL.add("liger")
+r7 = phase("P2s")
+assert r7["liger"] is None and not r7["checked"] and sorted(r7["runs"]) == ["ar_base", "ar_compile", "mtp_base", "mtp_compile"]
+assert r7["best"]["ar"]["variant"] == "base", r7["best"]
+FAIL.clear()
+print("\n================ DEV 2lane (defaults: AR baseline + MTP) ================")
+CMDS.clear()
+d1 = phase("DEV", 'DEV_GPU0_ARGS = ["model.mtp_depth=0"]\nDEV_GPU1_ARGS = []\nDEV_AR = None')
+assert d1["mode"] == "2lane" and all(d1["status"].values()) and sorted(d1["status"]) == ["gpu0", "gpu1", "gpu1_bench"], d1["status"]
+assert d1["base"] == [0.119, d1["runs"]["gpu0"]["eval"]["val/loss"]], d1["base"]
+assert sorted(d1["bench"]) == ["gpu1"] and sorted(d1["bench"]["gpu1"]["real:all"]) == ["graph AR", "graph k=1 v8192", "graph k=2 v8192"]
+assert sorted(d1["bench"]["gpu1"]) == ["real:all", "real:code", "real:latin", "real:thai"]
+cmds = dict(CMDS)
+for n in ("gpu0", "gpu1"):
+    c = cmds[n]
+    assert "train.max_steps=1500" in c and "train.eval_steps=[]" in c and "train.eval_vocab=8192" in c and "train.save_every=0" in c and "train.warmup_steps=100" in c
+    assert "configs/mtp_v2b_kaggle_t4x2.yaml" in c and ("model.mtp_depth=0" in c) == (n == "gpu0")
+b = cmds["gpu1_bench"]
+assert b[b.index("--engine") + 1:b.index("--draft-k")] == ["graph"] and arg(b, "--draft-vocab") == ["8192"]
+assert arg(b, "--real") == ["12"] and arg(b, "--repeats") == ["1"] and "--stop" not in b
+assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
+print("\n================ DEV 2lane, two MTP ideas against the pasted AR ================")
+CMDS.clear()
+d2 = phase("DEV")  # the Settings defaults: round 2, two MTP ideas against the pasted AR
+assert d2["base"] == [0.228, 4.6849] and sorted(d2["bench"]) == ["gpu0", "gpu1"], d2
+c0, c1 = dict(CMDS)["gpu0"], dict(CMDS)["gpu1"]  # round 3 defaults
+assert {"model.mtp_depth=1", "model.mtp_ce_frac=1.0", "model.mtp_vocab=8192"} <= set(c0) and "model.mtp_kl_alpha=0.5" not in c0
+assert {"model.mtp_depth=1", "model.mtp_kl_alpha=0.5"} <= set(c1) and "model.mtp_vocab=8192" not in c1
+print("\n================ DEV 2lane, a run with its own shortlist K ================")
+CMDS.clear()
+d4 = phase("DEV", 'DEV_GPU0_ARGS = ["model.mtp_depth=1", "model.mtp_vocab=4096", "train.eval_vocab=4096"]')
+c = dict(CMDS)
+assert arg(c["gpu0_bench"], "--draft-vocab") == ["4096"] and arg(c["gpu1_bench"], "--draft-vocab") == ["8192"]
+assert sorted(d4["bench"]["gpu0"]["real:all"]) == ["graph AR", "graph k=1 v4096", "graph k=2 v4096"], d4["bench"]["gpu0"]
+print("\n================ DEV ddp ================")
+CMDS.clear()
+d3 = phase("DEV", 'DEV_MODE = "ddp"\nDEV_GPU0_ARGS = ["model.mtp_ce_frac=0.25"]\nDEV_AR = (0.225, 4.40)')
+c = dict(CMDS)["ddp"]
+assert "torch.distributed.run" in c and "train.batch_size=16" in c and "model.mtp_ce_frac=0.25" in c, c
+assert sorted(d3["status"]) == ["ddp", "ddp_bench"] and all(d3["status"].values()), d3["status"]
+print("\nDRY RUN OK")

@@ -21,13 +21,13 @@ import sys
 from collections import defaultdict
 
 import torch
-from transformers import PreTrainedTokenizerFast
+from tokenizers import Tokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bench_mtp_decode import kind_of  # noqa: E402
 from kaen.models.mtp import MTPLM, speculative_greedy  # noqa: E402
-from train_stage1 import BlockData  # noqa: E402
+from train_ar_baseline import BlockData  # noqa: E402
 
 KINDS = ("thai", "latin", "code", "all")
 
@@ -111,12 +111,12 @@ def main():
     args = ap.parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.backends.cuda.matmul.allow_tf32 = False
-    tok = PreTrainedTokenizerFast.from_pretrained(args.tokenizer)
+    tok = Tokenizer.from_file(os.path.join(args.tokenizer, "tokenizer.json"))
     rows = kinds = None
     for path in args.ckpts:
         ck = torch.load(path, map_location="cpu", weights_only=False)
         cfg, tc = ck["config"], ck["config"]["train"]
-        model = MTPLM(**{k: v for k, v in cfg["model"].items() if k != "block_size"})
+        model = MTPLM(**cfg["model"])
         model.load_state_dict(ck["model"])
         model.to(device).eval()
         assert len(model.mtp) >= 2, "needs MTP depth >= 2"
@@ -125,7 +125,7 @@ def main():
             val = BlockData(cfg["data"], tc["seq_len"] + 1, cfg["model"]["vocab_size"], "val", device, tc["seed"])
             rows = val.blocks.to(torch.long) & 0xFFFF
             rows = rows[: args.rows] if args.rows else rows
-            kinds = [kind_of(tok.decode(r.tolist())) for r in rows]
+            kinds = [kind_of(tok.decode(r.tolist(), skip_special_tokens=False)) for r in rows]
             print("[rows] " + " | ".join(f"{k} {kinds.count(k)}" for k in KINDS[:3]) + f" | all {len(rows)}")
         tf, p0, p1 = teacher_forced(model, rows, kinds)
         print(f"\n{path}")

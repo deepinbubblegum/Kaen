@@ -8,7 +8,6 @@ model:
   n_kv_heads: 2
   max_seq_len: 1024
   tie_weights: true
-  block_size: null
   mtp_depth: 3                  # sequential MTP heads for t+2, t+3, t+4 (DeepSeek-V3 style)
   mtp_lambda: 0.3               # loss = main + 0.3 * mean(MTP losses)
   ce_chunk: 2048                # CE over 2048 tokens at a time, logits rebuilt in backward (0 = plain CE)
@@ -20,8 +19,8 @@ data:
 
 train:
   seed: 1337
-  seq_len: 256                  # same as Kaen-Mini's 8 blocks x 32
-  batch_size: 32                # 32 x 256 = 8k tokens/step, as Kaen-Mini
+  seq_len: 256
+  batch_size: 32                # 32 x 256 = 8k tokens/step
   max_steps: 500                # fast loop; same schedule as the AR baseline run (val 5.868)
   lr: 1.0e-3
   min_lr: 1.0e-4
@@ -32,5 +31,4 @@ train:
   bf16: true
   log_every: 50
   eval_every: 250
-  eval_batches: 20
   out_dir: checkpoints/mtp_mini

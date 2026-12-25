@@ -1,4 +1,4 @@
-# AR baseline (~22M params): plain causal LM with Kaen-Mini's trunk, same data / optimizer / tokens per step
+# AR baseline (~22M params): plain causal LM, 8k tokens per step
 model:
   vocab_size: 32768
   d_model: 384
@@ -7,7 +7,6 @@ model:
   n_kv_heads: 2
   max_seq_len: 1024
   tie_weights: true
-  block_size: null              # null = AR; b = block-parallel LM (b tokens predicted at once)
 
 data:
   train_bin: data/train.bin
@@ -16,8 +15,8 @@ data:
 
 train:
   seed: 1337
-  seq_len: 256                  # same as Kaen-Mini's 8 blocks x 32
-  batch_size: 32                # 32 x 256 = 8k tokens/step, as Kaen-Mini
+  seq_len: 256
+  batch_size: 32                # 32 x 256 = 8k tokens/step
   max_steps: 1500
   lr: 1.0e-3
   min_lr: 1.0e-4
@@ -28,5 +27,4 @@ train:
   bf16: true
   log_every: 50
   eval_every: 500
-  eval_batches: 10
   out_dir: checkpoints/ar_mini

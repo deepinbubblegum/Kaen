@@ -14,7 +14,6 @@ from array import array
 from typing import Iterable, Iterator
 
 from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
-from transformers import PreTrainedTokenizerFast
 
 VOCAB_SIZE = 32768
 SPECIAL_TOKENS = [
@@ -59,7 +58,7 @@ def iter_files(files: list[str]) -> Iterator[str]:
         yield from iter_line_chunks(path)
 
 
-def train(texts: Iterable[str], vocab_size: int = VOCAB_SIZE, min_frequency: int = 2) -> PreTrainedTokenizerFast:
+def train(texts: Iterable[str], vocab_size: int = VOCAB_SIZE, min_frequency: int = 2) -> Tokenizer:
     tok = build_tokenizer()
     trainer = trainers.BpeTrainer(
         vocab_size=vocab_size,
@@ -70,7 +69,8 @@ def train(texts: Iterable[str], vocab_size: int = VOCAB_SIZE, min_frequency: int
     )
     # Special-token strings (e.g. the "<|eos|>" doc separator) must not be learned as BPE merges.
     tok.train_from_iterator((strip_special(t) for t in texts), trainer=trainer)
-    return wrap(tok)
+    assert tok.token_to_id("<|pad|>") == 0, "pad must be id 0"
+    return tok
 
 
 def strip_special(text: str) -> str:
@@ -79,29 +79,18 @@ def strip_special(text: str) -> str:
     return text
 
 
-def wrap(tok: Tokenizer) -> PreTrainedTokenizerFast:
-    fast = PreTrainedTokenizerFast(
-        tokenizer_object=tok,
-        pad_token="<|pad|>", bos_token="<|bos|>", eos_token="<|eos|>", unk_token="<|unk|>",
-        additional_special_tokens=SPECIAL_TOKENS[4:],
-        clean_up_tokenization_spaces=False,
-    )
-    assert fast.pad_token_id == 0, "pad must be id 0 (Stage 1 ignore_index)"
-    return fast
-
-
-def sanity_check(tokenizer: PreTrainedTokenizerFast, samples: dict[str, str] = SAMPLES) -> dict[str, float]:
+def sanity_check(tokenizer: Tokenizer, samples: dict[str, str] = SAMPLES) -> dict[str, float]:
     """Assert lossless round-trip on every sample; return chars/token per sample."""
     ratios = {}
     for name, text in samples.items():
-        ids = tokenizer.encode(text, add_special_tokens=False)
-        decoded = tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        ids = tokenizer.encode(text, add_special_tokens=False).ids
+        decoded = tokenizer.decode(ids, skip_special_tokens=False)
         expected = unicodedata.normalize("NFC", text)
         assert decoded == expected, f"round-trip failed for {name!r}:\n{expected!r}\n!=\n{decoded!r}"
         ratios[name] = len(text) / max(len(ids), 1)
         print(f"  {name:8s} {len(text):5d} chars  {len(ids):5d} tokens  {ratios[name]:.2f} chars/token")
     for special in SPECIAL_TOKENS:
-        assert len(tokenizer.encode(special, add_special_tokens=False)) == 1, f"{special} not atomic"
+        assert len(tokenizer.encode(special, add_special_tokens=False).ids) == 1, f"{special} not atomic"
     return ratios
 
 
@@ -119,23 +108,23 @@ def iter_line_chunks(path: str, chunk_chars: int = 1 << 20) -> Iterator[str]:
         yield "".join(buf)
 
 
-def encode_to_bin(tokenizer: PreTrainedTokenizerFast, files: list[str], out_path: str,
+def encode_to_bin(tokenizer: Tokenizer, files: list[str], out_path: str,
                   chunk_chars: int = 1 << 20, batch_chunks: int = 16) -> int:
     """Stream files into a flat uint16 token stream, one <|eos|> after each file.
 
     Files are read in line-aligned chunks and encoded in parallel batches; peak RAM is about
     chunk_chars * batch_chunks characters regardless of file size.
     """
-    assert len(tokenizer) <= 1 << 16, "vocab does not fit uint16"
-    eos = tokenizer.eos_token_id
+    assert tokenizer.get_vocab_size() <= 1 << 16, "vocab does not fit uint16"
+    eos = tokenizer.token_to_id("<|eos|>")
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     total = 0
 
     def flush(batch: list[str], out) -> int:
         n = 0
-        for ids in tokenizer(batch, add_special_tokens=False)["input_ids"]:
-            array("H", ids).tofile(out)  # native byte order (little-endian on x86/ARM)
-            n += len(ids)
+        for enc in tokenizer.encode_batch(batch, add_special_tokens=False):
+            array("H", enc.ids).tofile(out)  # native byte order (little-endian on x86/ARM)
+            n += len(enc.ids)
         return n
 
     with open(out_path, "wb") as out:
@@ -174,13 +163,14 @@ def main():
     args = ap.parse_args()
 
     if args.load:
-        tokenizer = PreTrainedTokenizerFast.from_pretrained(args.load)
+        tokenizer = Tokenizer.from_file(os.path.join(args.load, "tokenizer.json"))
     else:
         if not args.files:
             ap.error("--files is required unless --load is given")
         tokenizer = train(iter_files(expand(args.files)), args.vocab_size, args.min_frequency)
-        tokenizer.save_pretrained(args.out)
-        print(f"saved tokenizer ({len(tokenizer)} tokens) to {args.out}")
+        os.makedirs(args.out, exist_ok=True)
+        tokenizer.save(os.path.join(args.out, "tokenizer.json"))
+        print(f"saved tokenizer ({tokenizer.get_vocab_size()} tokens) to {args.out}/tokenizer.json")
 
     print("sanity check:")
     sanity_check(tokenizer)

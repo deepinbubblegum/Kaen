@@ -10,7 +10,6 @@ model:
   # d_ff 1536 (SwiGLU) is the block default for d576: 8/3 * 576 rounded up to a multiple of 64
   max_seq_len: 2048             # RoPE table; train.seq_len may go up to this
   tie_weights: true
-  block_size: null
   qk_norm: true                 # per-head RMSNorm on q, k before RoPE / SDPA
   mtp_depth: 3                  # MTP heads for t+2, t+3, t+4
   mtp_lambda: 0.3               # loss = main + 0.3 * mean(MTP losses)
@@ -37,5 +36,4 @@ train:
   bf16: true
   log_every: 20
   eval_every: 500
-  eval_batches: 20
   out_dir: checkpoints/kaen_mtp_100m

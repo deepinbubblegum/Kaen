@@ -14,8 +14,7 @@ from kaen.models.mtp import MTPLM, ar_greedy, liger_ce, speculative_greedy
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 from kaen.utils.amp import autocast_dtype  # noqa: E402
-from train_ar_baseline import ddp_setup, evaluate, set_mtp_phase  # noqa: E402
-from train_stage1 import BlockData, lr_lambda, make_optimizer, strip_prefix  # noqa: E402
+from train_ar_baseline import BlockData, ddp_setup, evaluate, lr_lambda, make_optimizer, set_mtp_phase, strip_prefix  # noqa: E402
 
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -104,12 +103,17 @@ def test_mtp_loss_reports_every_head_and_learns(trained):
     assert all(acc > 0.9 for _, acc in trained.last.values())
 
 
+def apply_repetition_penalty(logits: torch.Tensor, history: torch.Tensor, penalty: float) -> torch.Tensor:
+    """Reference CTRL penalty: logits [B, T, V], history [B, H] ids; seen tokens' logits / penalty if > 0, else *."""
+    seen = torch.zeros(logits.shape[0], logits.shape[-1], dtype=torch.bool, device=logits.device).scatter_(1, history, True)[:, None]
+    return torch.where(seen.expand_as(logits), torch.where(logits > 0, logits / penalty, logits * penalty), logits)
+
+
 def reference_drafts(model: MTPLM, toks: torch.Tensor, penalty: float = 1.0,
                      ids: torch.Tensor | None = None) -> torch.Tensor:
     """Drafts from full recomputation (the training-time path): toks = committed tokens + pending t_{n+1}.
-    penalty: on every token of toks and the earlier drafts (as generator.apply_repetition_penalty); ids: the
+    penalty: on every token of toks and the earlier drafts (apply_repetition_penalty); ids: the
     draft shortlist (the best listed token after the penalty)."""
-    from kaen.models.generator import apply_repetition_penalty
     n, drafts = toks.shape[1] - 2, []
     h0 = model.trunk(toks[:, : n + 1])
     for k in range(1, len(model.mtp) + 1):
@@ -303,49 +307,25 @@ def draft_ids(kind: str, model: MTPLM) -> torch.Tensor | None:
     return None
 
 
-STOPS = {"none": {}, "prob": {"min_draft_prob": 0.9}, "margin": {"min_draft_margin": 2.0},
-         "both": {"min_draft_prob": 0.5, "min_draft_margin": 1.0}}
-
-
 @pytest.mark.parametrize("vocab", ["full", "permuted", "half", "no_pattern"])
-@pytest.mark.parametrize("stop", list(STOPS))
 @pytest.mark.parametrize("penalty", [1.0, 1.3])
 @pytest.mark.parametrize("which", ["random", "trained"])
-def test_shortlist_and_dynamic_depth_are_lossless(vocab, stop, penalty, which, trained):
+def test_shortlist_is_lossless(vocab, penalty, which, trained):
     model = tiny().eval() if which == "random" else trained
     prompt = (torch.randint(1, V, (1, 6), generator=torch.Generator().manual_seed(3)) if which == "random"
               else trained.pattern[torch.arange(6) % 7][None])
     ids = draft_ids(vocab, trained)
-    out, stats = speculative_greedy(model, prompt, 50, repetition_penalty=penalty, draft_vocab=ids, **STOPS[stop])
+    out, stats = speculative_greedy(model, prompt, 50, repetition_penalty=penalty, draft_vocab=ids)
     assert torch.equal(out, ar_greedy(model, prompt, 50, repetition_penalty=penalty))
     for a, (_, drafts) in zip(stats["accepted"], stats["drafts"]):
-        assert 1 <= drafts.shape[1] <= D and a <= drafts.shape[1]
-        assert stop != "none" or drafts.shape[1] == D
+        assert drafts.shape[1] == D and a <= D
         if ids is not None:
             assert set(drafts.flatten().tolist()) <= set(ids.tolist())
     mean = sum(stats["accepted"]) / len(stats["accepted"])
-    if which == "trained" and penalty == 1.0 and vocab in ("full", "permuted") and stop == "none":
+    if which == "trained" and penalty == 1.0 and vocab in ("full", "permuted"):
         assert mean > 2
     if which == "trained" and vocab == "no_pattern":
         assert mean == 0
-
-
-@pytest.mark.parametrize("which", ["random", "trained", "qk_norm"])
-@pytest.mark.parametrize("seed", [0, 1])
-def test_dynamic_depth_drafts_match_full_recompute_after_skipped_modules(which, seed, trained, monkeypatch):
-    """Stops forced at random: modules skipped for a few steps catch their caches up and still draft exactly
-    what the training-time computation gives."""
-    model = {"random": lambda: tiny().eval(), "trained": lambda: trained,
-             "qk_norm": lambda: tiny(qk_norm=True).eval()}[which]()
-    gen = torch.Generator().manual_seed(seed)
-    monkeypatch.setattr(mtp.DraftHead, "low_confidence", staticmethod(lambda *_: bool(torch.rand(1, generator=gen) < 0.4)))
-    prompt = trained.pattern[torch.arange(9) % 7][None]
-    out, stats = speculative_greedy(model, prompt, 60, min_draft_prob=0.5)
-    assert torch.equal(out, ar_greedy(model, prompt, 60))
-    assert {d.shape[1] for _, d in stats["drafts"]} == {1, 2, D}
-    with torch.no_grad():
-        for toks, drafts in stats["drafts"]:
-            assert torch.equal(drafts, reference_drafts(model, toks)[:, : drafts.shape[1]])
 
 
 @pytest.mark.parametrize("penalty", [1.0, 1.3, 3.0])
@@ -383,35 +363,20 @@ def test_token_counts_and_frequency_shortlist(tmp_path):
     assert frequency_shortlist(counts, 5).tolist() == [3, 7, 39999, 0, 12]  # ties: lower id first
 
 
-@pytest.mark.parametrize("which", ["random", "trained"])
-def test_dynamic_depth_extremes(which, trained):
-    """A threshold no draft reaches = draft_k 1; one every draft passes = no dynamic depth (same stats)."""
-    model = tiny().eval() if which == "random" else trained
-    prompt = trained.pattern[torch.arange(6) % 7][None]
-    full, one = speculative_greedy(model, prompt, 50)[1], speculative_greedy(model, prompt, 50, draft_k=1)[1]
-    for kw in ({"min_draft_prob": 1.01}, {"min_draft_margin": float("inf")}):
-        st = speculative_greedy(model, prompt, 50, **kw)[1]
-        assert st["accepted"] == one["accepted"] and all(d.shape[1] == 1 for _, d in st["drafts"])
-    st = speculative_greedy(model, prompt, 50, min_draft_prob=0.0, min_draft_margin=-1.0)[1]
-    assert st["accepted"] == full["accepted"]
-
-
 @needs_cuda
-def test_shortlist_and_dynamic_depth_under_fp16_autocast(trained):
+def test_shortlist_under_fp16_autocast(trained):
     import copy
     model = copy.deepcopy(trained).cuda()
     prompt = trained.pattern[torch.arange(9) % 7][None].cuda()
     with torch.autocast("cuda", dtype=torch.float16):
         ref = ar_greedy(model, prompt, 60, repetition_penalty=1.3)
-        out, stats = speculative_greedy(model, prompt, 60, repetition_penalty=1.3, draft_vocab=draft_ids("half", trained),
-                                        min_draft_margin=1.0)
+        out, stats = speculative_greedy(model, prompt, 60, repetition_penalty=1.3, draft_vocab=draft_ids("half", trained))
     assert torch.equal(out, ref)
 
 
 @pytest.mark.parametrize("qk_norm", [False, True])
 @pytest.mark.parametrize("penalty", [1.0, 3.0])  # 3.0: strong enough to change a random model's output
 def test_ar_greedy_matches_naive_full_recompute(penalty, qk_norm):
-    from kaen.models.generator import apply_repetition_penalty
     model = tiny(qk_norm=qk_norm).eval()
     ids = torch.randint(1, V, (1, 6), generator=torch.Generator().manual_seed(4))
     out = ar_greedy(model, ids, 30, repetition_penalty=penalty)
@@ -433,7 +398,7 @@ def test_qk_norm_off_adds_no_weights_on_adds_one_pair_per_attention():
 @pytest.mark.skipif(not os.path.exists(CKPT_22M), reason="22M MTP checkpoint not present")
 def test_old_22m_checkpoint_still_loads_strictly():
     ck = torch.load(CKPT_22M, map_location="cpu", weights_only=False)
-    model = MTPLM(**{k: v for k, v in ck["config"]["model"].items() if k != "block_size"})
+    model = MTPLM(**ck["config"]["model"])
     model.load_state_dict(ck["model"])  # strict: no missing / unexpected keys
 
 
@@ -737,7 +702,7 @@ def test_wsd_schedule_and_default_cosine():
 def test_evaluate_uses_every_val_row_weighted_by_rows():
     model = tiny(2)
     data = BlockData({"synthetic": True}, 33, V, "val", torch.device("cpu"), 0)
-    tc = {"batch_size": 7, "eval_batches": 3}  # 4096 rows: the last batch has 1 row
+    tc = {"batch_size": 7}  # 4096 rows: the last batch has 1 row
     amp = lambda: torch.autocast("cpu", enabled=False)  # noqa: E731
     m1, m2 = evaluate(model, data, tc, amp), evaluate(model, data, tc, amp)
     assert m1 == m2 and model.training  # deterministic; evaluate() restores train mode
@@ -784,15 +749,31 @@ def test_blockdata_ranks_split_the_single_process_batch():
             assert torch.equal(torch.cat([p[i] for p in parts]), one[i])
 
 
+def test_blockdata_reads_every_row_once_per_epoch_and_resumes_mid_stream(tmp_path):
+    """Rows without replacement: each epoch is one permutation of every row, the next epoch another; a reader
+    started at pos = rows already drawn continues the same stream (resume). uint16 ids above int16 survive."""
+    import numpy as np
+    R, L = 50, 4
+    (np.arange(R * L, dtype=np.uint16) + 40000).tofile(tmp_path / "t.bin")  # row r = tokens 40000 + 4r ..
+    cfg = {"train_bin": str(tmp_path / "t.bin"), "val_bin": str(tmp_path / "t.bin")}
+    rows = lambda d, n: [(int(r[0]) - 40000) // L for _ in range(n) for r in d.batch(7)]  # noqa: E731
+    got = rows(BlockData(cfg, L, 65536, "train", torch.device("cpu"), 3), 15)  # 105 rows: 2 epochs + 5
+    assert sorted(got[:R]) == sorted(got[R : 2 * R]) == list(range(R)) and got[:R] != got[R : 2 * R]
+    resumed = BlockData(cfg, L, 65536, "train", torch.device("cpu"), 3)
+    resumed.pos = 6 * 7  # 6 steps of 7 rows done
+    assert rows(resumed, 9) == got[42:]
+
+
 def _free_port() -> int:
     with socket.socket() as sk:
         sk.bind(("127.0.0.1", 0))
         return sk.getsockname()[1]
 
 
-def _train(tmp_path, name: str, world: int, batch: int, *extra: str) -> tuple[dict, list]:
+def _train(tmp_path, name: str, world: int, batch: int, *extra: str, ok: bool = True):
     """Run scripts/train_ar_baseline.py on CPU (CUDA hidden) as `world` torchrun-style ranks over gloo; tiny
-    MTPLM on synthetic data, 4 steps. Returns (final checkpoint, metrics.jsonl records)."""
+    MTPLM on synthetic data, 4 steps. Returns (final checkpoint, metrics.jsonl records, rank 0's log); with
+    ok=False the run must fail: returns rank 0's stderr."""
     out = tmp_path / name
     root = os.path.join(os.path.dirname(__file__), "..")
     cmd = [sys.executable, os.path.join(root, "scripts", "train_ar_baseline.py"), "--config",
@@ -807,6 +788,9 @@ def _train(tmp_path, name: str, world: int, batch: int, *extra: str) -> tuple[di
                               if world > 1 else env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                               encoding="utf-8") for r in range(world)]
     outs = [pr.communicate(timeout=300) for pr in procs]
+    if not ok:
+        assert all(pr.returncode != 0 for pr in procs), outs
+        return outs[0][1]
     assert all(pr.returncode == 0 for pr in procs), outs
     logs = [o for o, _ in outs]
     assert logs[1:] == [""] * (world - 1), outs  # only rank 0 prints (stderr: c10d warnings are fine)
@@ -842,6 +826,12 @@ def test_resume_continues_from_the_rolling_checkpoint(tmp_path):
     ck3, _, _ = _train(tmp_path, "steps", 1, 4, "train.save_steps=[3]")
     small = torch.load(tmp_path / "steps" / "ckpt_3.pt", weights_only=False)  # extra checkpoints: weights only
     assert small["step"] == 3 and "optimizer" not in small and small["model"].keys() == ck3["model"].keys()
+    # --resume refuses a checkpoint it would misuse: another model config (here only the loss) or weights only
+    err = _train(tmp_path, "run", 1, 4, "--resume", "--set", "train.max_steps=6", "model.mtp_kl_alpha=0.5", ok=False)
+    assert "weights-only or has another model config" in err, err
+    (tmp_path / "w").mkdir()
+    torch.save(small, tmp_path / "w" / "ckpt.pt")
+    assert "weights-only or has another model config" in _train(tmp_path, "w", 1, 4, "--resume", ok=False)
 
 
 @pytest.mark.slow  # trains in subprocesses (~20 s): pytest -m slow, or the Kaggle CPU notebook
@@ -865,5 +855,7 @@ def test_trainer_builds_the_decode_shortlist_for_mtp_vocab_and_eval_vocab(tmp_pa
         assert ("mtp1_kl" in log) == (name == "kl") and "top-16 loss" in log
         ev = [r for r in rec if "val/loss" in r]
         assert ev and all({"val/mtp1_loss", "val/mtp1_sl_loss", "val/mtp1_sl_acc"} <= r.keys() for r in ev)
-        model = MTPLM(**{k: v for k, v in ck["config"]["model"].items() if k != "block_size"})
+        model = MTPLM(**ck["config"]["model"])
         model.load_state_dict(strip_prefix(ck["model"]))  # strict: the shortlist buffers aren't saved
+    err = _train(tmp_path, "two", 1, 4, *data, "model.mtp_vocab=16", "train.eval_vocab=8", ok=False)
+    assert "mtp_vocab and train.eval_vocab differ" in err, err
