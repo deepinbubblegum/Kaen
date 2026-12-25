@@ -34,6 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kaen.models import RMSNorm, TransformerBlock, build_hybrid_mask, build_layout  # noqa: E402
 from kaen.models.mtp import MTPLM  # noqa: E402
 from kaen.utils.amp import autocast_dtype  # noqa: E402
+from kaen.utils.shortlist import frequency_shortlist, token_counts  # noqa: E402
 from train_stage1 import BlockData, load_config, lr_lambda, make_optimizer, save_checkpoint, strip_prefix  # noqa: E402
 
 
@@ -191,6 +192,15 @@ def main():
     kind = f"block-parallel LM (block_size {bs})" if bs else f"AR + MTP depth {depth}" if depth else "AR baseline"
     amp_desc = {None: "fp32", torch.bfloat16: "bf16", torch.float16: "fp16 + GradScaler"}[amp_dtype]
     print(f"[model] {kind} {n_params / 1e6:.2f}M params | device={device} x {world} rank(s) | amp={amp_desc}")
+    K = mc.get("mtp_vocab", 0) or tc.get("eval_vocab", 0)
+    if depth and K:  # the same top-K bench_mtp_decode.py --draft-vocab K drafts from (same train.bin, same function)
+        counts = token_counts(cfg["data"]["train_bin"], mc["vocab_size"])
+        top = frequency_shortlist(counts, K)
+        model.set_shortlist(top.to(device))
+        print(f"[mtp] shortlist top {K}: {counts[top].sum() / counts.sum():.1%} of train tokens | "
+              + ("MTP head CE on it" if mc.get("mtp_vocab") else "eval only (val/mtp*_sl_*)"))
+    if depth and mc.get("mtp_kl_alpha"):
+        print(f"[mtp] head loss = {1 - mc['mtp_kl_alpha']:g} CE + {mc['mtp_kl_alpha']:g} KL(main || head), teacher detached")
     opt = make_optimizer(model, tc)
     print(f"[optim] AdamW fused={opt.defaults['fused']} | "
           + " | ".join(f"{'mtp' if g['mtp'] else 'trunk'} wd {g['wd0']}: {len(g['params'])} tensors" for g in opt.param_groups))
@@ -304,7 +314,9 @@ def main():
                 for k in range(1, depth + 1):
                     if f"val/mtp{k}_loss" not in m:  # AR-only phase: MTP heads not run
                         continue
-                    print(f"  eval[mtp{k} t+{k + 1}] | loss {m[f'val/mtp{k}_loss']:.4f} | acc {m[f'val/mtp{k}_acc']:.3f}")
+                    sl = f" | top-{K} loss {m[f'val/mtp{k}_sl_loss']:.4f} acc {m[f'val/mtp{k}_sl_acc']:.3f}" \
+                        if f"val/mtp{k}_sl_loss" in m else ""
+                    print(f"  eval[mtp{k} t+{k + 1}] | loss {m[f'val/mtp{k}_loss']:.4f} | acc {m[f'val/mtp{k}_acc']:.3f}{sl}")
                 metrics_file.write(json.dumps({"step": step, "train_time": train_time, **m}) + "\n")
                 metrics_file.flush()
             if rank == 0 and step in save_steps:

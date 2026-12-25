@@ -19,6 +19,9 @@ model:
   ce_chunk: 2048                # custom_chunked chunk / eval chunk (0 = plain CE)
   ce_backend: auto              # auto = liger if liger-kernel is installed (Linux + CUDA), else custom_chunked
   mtp_ce_frac: 0.5              # training: CE on a random fraction of each MTP head's positions (main: always all)
+  mtp_vocab: 0                  # > 0: MTP head CE over the top-K train.bin tokens only (the decode draft
+                                #   shortlist), targets outside it skipped; 0 = full vocabulary
+  mtp_kl_alpha: 0.0             # MTP head loss = (1 - a) CE + a KL(main || head), the main head detached
 
 data:
   train_bin: data/train.bin
@@ -50,4 +53,5 @@ train:
   save_steps: []                # extra weights-only ckpt_{step}.pt (also evaluated there; no resume)
   save_every: 500               # rolling out_dir/ckpt.pt (one file, ~310 MB at 22M with AdamW state) for --resume
   eval_batches: 20              # unused by MTPLM runs (they eval every val row); block-parallel and --draws only
+  eval_vocab: 0                 # MTP runs: also val/mtp{k}_sl_* over the top-K train tokens (mtp_vocab wins)
   out_dir: /kaggle/working/checkpoints/mtp_v2b_kaggle_t4x2

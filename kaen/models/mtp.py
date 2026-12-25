@@ -92,10 +92,12 @@ class _LinearCrossEntropy(torch.autograd.Function):
 
     Under 16-bit autocast all three matmuls (logits, dX, dW) take 16-bit operands, with x and weight cast once
     per call; log-softmax, the loss and the target's p - 1 are fp32, and dX / dW leave the matmul in fp32 (dW
-    summed over chunks in fp32). Without autocast everything stays in x's dtype."""
+    summed over chunks in fp32). Without autocast everything stays in x's dtype.
+
+    ignore: targets of -100 add no loss, no correct count and no gradient (the caller divides by the rest)."""
 
     @staticmethod
-    def forward(ctx, x, weight, target, chunk: int):
+    def forward(ctx, x, weight, target, chunk: int, ignore: bool = False):
         dev, N, V = x.device, len(target), weight.shape[0]
         cd = torch.get_autocast_dtype(dev.type) if torch.is_autocast_enabled(dev.type) else x.dtype
         with torch.autocast(dev.type, enabled=False):  # dtypes below are explicit
@@ -108,13 +110,19 @@ class _LinearCrossEntropy(torch.autograd.Function):
             for i in range(0, N, chunk):
                 xc, tc = xs[i : i + chunk], target[i : i + chunk]
                 logits = xc @ ws.T
-                correct += (logits.argmax(-1) == tc).sum()
+                correct += (logits.argmax(-1) == tc).sum()  # an ignored -100 never matches
+                if ignore:
+                    valid, tc = tc >= 0, tc.clamp_min(0)
                 logp = torch.log_softmax(logits, -1, dtype=torch.float32)
                 logp_t = logp.gather(1, tc[:, None]).squeeze(1)
+                if ignore:
+                    logp_t = logp_t * valid
                 loss -= logp_t.sum()
                 grad = torch.exp(logp, out=buf[: len(tc)])  # softmax, written in the matmul dtype
                 # d(sum CE) / d logits = softmax - onehot; the target entry p_t - 1 = expm1(log p_t), in fp32
                 grad[torch.arange(len(tc), device=dev), tc] = torch.expm1(logp_t).to(cd)
+                if ignore:
+                    grad.masked_fill_(~valid[:, None], 0)
                 _mm_f32(grad, ws, grad_x[i : i + chunk])
                 _addmm_f32(grad_w, grad.T, xc)
         ctx.save_for_backward(grad_x, grad_w)
@@ -126,7 +134,37 @@ class _LinearCrossEntropy(torch.autograd.Function):
     def backward(ctx, grad_loss, _grad_correct):
         grad_x, grad_w = ctx.saved_tensors
         x_dtype, w_dtype = ctx.dtypes
-        return (grad_x * grad_loss).to(x_dtype), (grad_w * grad_loss).to(w_dtype), None, None
+        return (grad_x * grad_loss).to(x_dtype), (grad_w * grad_loss).to(w_dtype), None, None, None
+
+
+class _LinearKL(torch.autograd.Function):
+    """Sum over rows of KL(softmax(t W^T) || softmax(x W^T)): an MTP head's hidden x distilled toward the main
+    head's t (the main hidden at the position that predicts the same token). t and weight are the teacher: they
+    get no gradient. The gradient for x, (p_x - p_t) W, is computed chunk by chunk inside forward like
+    _LinearCrossEntropy: one [chunk, V] block at a time, fp32 softmaxes, 16-bit matmuls under autocast."""
+
+    @staticmethod
+    def forward(ctx, x, t, weight, chunk: int):
+        dev = x.device
+        cd = torch.get_autocast_dtype(dev.type) if torch.is_autocast_enabled(dev.type) else x.dtype
+        with torch.autocast(dev.type, enabled=False):
+            xs, ts, ws = x.to(cd), t.to(cd), weight.to(cd)
+            grad_x = torch.empty(x.shape, dtype=torch.float32, device=dev)
+            loss = torch.zeros((), dtype=torch.float32, device=dev)
+            for i in range(0, len(x), chunk):
+                lt = torch.log_softmax(ts[i : i + chunk] @ ws.T, -1, dtype=torch.float32)
+                lx = torch.log_softmax(xs[i : i + chunk] @ ws.T, -1, dtype=torch.float32)
+                pt = lt.exp()
+                loss += lt.sub_(lx).mul_(pt).sum()  # sum p_t (log p_t - log p_x)
+                _mm_f32(lx.exp_().sub_(pt).to(cd), ws, grad_x[i : i + chunk])  # d KL / d logits_x = p_x - p_t
+        ctx.save_for_backward(grad_x)
+        ctx.x_dtype = x.dtype
+        return loss
+
+    @staticmethod
+    def backward(ctx, grad_loss):
+        (grad_x,) = ctx.saved_tensors
+        return (grad_x * grad_loss).to(ctx.x_dtype), None, None, None
 
 
 @functools.cache
@@ -153,8 +191,14 @@ CE_BACKENDS = ("auto", "liger", "custom_chunked", "plain")
 
 
 @torch.compiler.disable  # traced by torch.compile (torch 2.11) its gradients came out all zero: keep it eager
-def _custom_loss_correct(x: torch.Tensor, weight: torch.Tensor, target: torch.Tensor, chunk: int):
-    return _LinearCrossEntropy.apply(x, weight, target, chunk)
+def _custom_loss_correct(x: torch.Tensor, weight: torch.Tensor, target: torch.Tensor, chunk: int,
+                         ignore: bool = False):
+    return _LinearCrossEntropy.apply(x, weight, target, chunk, ignore)
+
+
+@torch.compiler.disable  # like _custom_loss_correct: a hand-written backward, kept eager
+def _custom_kl(x: torch.Tensor, t: torch.Tensor, weight: torch.Tensor, chunk: int):
+    return _LinearKL.apply(x, t, weight, chunk)
 
 
 class MTPModule(nn.Module):
@@ -175,7 +219,8 @@ class MTPLM(nn.Module):
     def __init__(self, vocab_size: int, d_model: int, n_layers: int, n_heads: int, n_kv_heads: int,
                  max_seq_len: int = 1024, tie_weights: bool = True, mtp_depth: int = 0, mtp_lambda: float = 0.3,
                  ce_chunk: int = 2048, qk_norm: bool = False, grad_checkpoint: bool = False,
-                 ce_backend: str = "auto", mtp_ce_frac: float = 1.0, scaled_residual_init: bool = False):
+                 ce_backend: str = "auto", mtp_ce_frac: float = 1.0, scaled_residual_init: bool = False,
+                 mtp_vocab: int = 0, mtp_kl_alpha: float = 0.0):
         super().__init__()
         self.tok_emb = nn.Embedding(vocab_size, d_model)
         self.layers = nn.ModuleList(TransformerBlock(d_model, n_heads, 0.0, max_seq_len, n_kv_heads, qk_norm)
@@ -208,6 +253,12 @@ class MTPLM(nn.Module):
         # on all of them); the main head and eval always use every position
         assert 0.0 < mtp_ce_frac <= 1.0
         self.mtp_ce_frac = mtp_ce_frac
+        # training only: mtp_vocab > 0 = each MTP head's CE over the set_shortlist() logits (the decode draft
+        # shortlist), targets outside it skipped; mtp_kl_alpha = a: head loss (1 - a) CE + a KL(main || head)
+        assert 0.0 <= mtp_kl_alpha <= 1.0
+        self.mtp_vocab, self.mtp_kl_alpha = mtp_vocab, mtp_kl_alpha
+        self.register_buffer("vocab_ids", None, persistent=False)  # set_shortlist(); not in checkpoints
+        self.register_buffer("vocab_remap", None, persistent=False)
         self.grad_checkpoint = grad_checkpoint  # recompute trunk blocks in backward (training only)
         assert self.lm_head.bias is None
         self.last: dict = {}  # per-head (loss, acc) of the last forward, detached
@@ -227,34 +278,53 @@ class MTPLM(nn.Module):
             hs.append(h)
         return hs
 
+    def set_shortlist(self, ids: torch.Tensor) -> None:
+        """MTP head shortlist (kaen.utils.shortlist.frequency_shortlist of train.bin, as bench_mtp_decode builds
+        it): the heads' CE in training when mtp_vocab > 0, and in eval val/mtp{k}_sl_* (CE and accuracy over these
+        logits, on the targets inside it: the head as a shortlist drafter)."""
+        remap = torch.full((self.lm_head.out_features,), -100, dtype=torch.long, device=ids.device)
+        remap[ids] = torch.arange(len(ids), device=ids.device)
+        self.vocab_ids, self.vocab_remap = ids, remap
+
     def ce_kind(self, x: torch.Tensor) -> str:
         kind = self.ce_backend
         if kind == "auto":
             kind = "liger" if x.is_cuda and liger_ce() is not None else "custom_chunked"
         return "plain" if kind == "custom_chunked" and not self.ce_chunk else kind  # ce_chunk 0 = plain CE
 
-    def head_loss(self, h: torch.Tensor, norm: nn.Module, target: torch.Tensor, frac: float = 1.0):
-        """(mean CE, accuracy) of lm_head(norm(h)) [B, T, d] vs target [B, T], over a random `frac` of the
-        positions (a fixed count, so no sync). In training liger and _LinearCrossEntropy take the logits'
-        gradients chunk by chunk on the spot; without grad (eval, decoding) the logits exist ce_chunk tokens
-        at a time."""
+    def head_loss(self, h: torch.Tensor, norm: nn.Module, target: torch.Tensor, frac: float = 1.0,
+                  teacher: torch.Tensor | None = None, shortlist: bool = False):
+        """(mean CE, accuracy, mean KL or None) of lm_head(norm(h)) [B, T, d] vs target [B, T], over a random
+        `frac` of the positions (a fixed count, so no sync). In training liger and _LinearCrossEntropy take the
+        logits' gradients chunk by chunk on the spot; without grad (eval, decoding) the logits exist ce_chunk
+        tokens at a time. teacher [B, T, d]: normed main hiddens (detached) for KL(main || head) at the same
+        positions. shortlist: CE over the set_shortlist() logits; targets outside it are skipped, and CE and
+        accuracy are over the rest (a tensor count: no sync)."""
         h, target = h.flatten(0, 1), target.flatten()
+        teacher = None if teacher is None else teacher.flatten(0, 1)
         if frac < 1.0:
             keep = torch.randperm(len(target), device=h.device)[: max(1, round(len(target) * frac))]
             h, target = h[keep], target[keep]
+            teacher = None if teacher is None else teacher[keep]
         x = norm(h)
+        weight, n = self.lm_head.weight, len(target)
+        if shortlist:  # weight[ids]: index_select, whose backward adds each row's gradient into lm_head.weight
+            weight, target = weight[self.vocab_ids], self.vocab_remap[target]
+            n = (target >= 0).sum().clamp_min(1)
+        kl = None if teacher is None else \
+            _custom_kl(x, teacher, self.lm_head.weight.detach(), self.ce_chunk or len(x)) / len(x)
         kind = self.ce_kind(x)
         if kind == "liger" and torch.is_grad_enabled():
-            return _liger_loss_acc(self.lm_head.weight, x, target)
+            return (*_liger_loss_acc(weight, x, target), kl)  # liger skips -100 targets (its ignore_index)
         if kind == "custom_chunked" and torch.is_grad_enabled():
-            loss, correct = _custom_loss_correct(x, self.lm_head.weight, target, self.ce_chunk)
+            loss, correct = _custom_loss_correct(x, weight, target, self.ce_chunk, shortlist)
         else:
             step, loss, correct = (self.ce_chunk if kind != "plain" else 0) or len(target), 0, 0
             for i in range(0, len(target), step):
-                logits, tc = self.lm_head(x[i : i + step]).float(), target[i : i + step]
-                loss = loss + F.cross_entropy(logits, tc, reduction="sum")
+                logits, tc = F.linear(x[i : i + step], weight).float(), target[i : i + step]
+                loss = loss + F.cross_entropy(logits, tc, reduction="sum")  # skips -100
                 correct = correct + (logits.argmax(-1) == tc).sum()
-        return loss / len(target), correct / len(target)
+        return loss / n, correct / n, kl
 
     def forward(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """ids [B, T + 1] -> (L_main + mtp_lambda * mean_k L_k, main next-token accuracy)."""
@@ -264,9 +334,20 @@ class MTPLM(nn.Module):
         for k, (m, h) in enumerate(zip(self.mtp, self.mtp_hiddens(h0, ids) if self.mtp_active else []), 1):
             heads.append((h[:, : T - k], m.out_norm))  # position i predicts t_{i+k+1}
         losses, self.last = [], {}
+        a = self.mtp_kl_alpha if self.training else 0.0
+        assert not (self.training and self.mtp_vocab and self.vocab_ids is None), "mtp_vocab: call set_shortlist()"
         for k, (h, norm) in enumerate(heads):
-            loss, acc = self.head_loss(h, norm, ids[:, k + 1 :], self.mtp_ce_frac if k and self.training else 1.0)
-            self.last["main" if k == 0 else f"mtp{k}"] = (loss.detach(), acc.detach())
+            name, frac = ("main", 1.0) if k == 0 else (f"mtp{k}", self.mtp_ce_frac if self.training else 1.0)
+            # teacher: the main head at i + k predicts head k's target at i; detached (no gradient into the trunk)
+            teacher = self.norm(h0[:, k : k + h.shape[1]]).detach() if k and a else None
+            loss, acc, kl = self.head_loss(h, norm, ids[:, k + 1 :], frac, teacher,
+                                           bool(k and self.training and self.mtp_vocab))
+            self.last[name] = (loss.detach(), acc.detach())
+            if kl is not None:
+                self.last[f"{name}_kl"] = (kl.detach(), acc.detach())
+                loss = (1 - a) * loss + a * kl
+            if k and not self.training and self.vocab_ids is not None:  # eval: the head as a shortlist drafter
+                self.last[f"{name}_sl"] = self.head_loss(h, norm, ids[:, k + 1 :], shortlist=True)[:2]
             losses.append(loss)
         total = losses[0] + self.mtp_lambda * torch.stack(losses[1:]).mean() if len(losses) > 1 else losses[0]
         return total, self.last["main"][1]

@@ -16,6 +16,9 @@ model:
   ce_chunk: 2048                # custom_chunked chunk / eval chunk (0 = plain CE)
   ce_backend: auto              # auto | liger | custom_chunked | plain (auto = liger on Linux + CUDA, else custom)
   mtp_ce_frac: 0.5              # training: CE on a random fraction of each MTP head's positions (main: always all)
+  mtp_vocab: 0                  # > 0: MTP head CE over the top-K train.bin tokens only (the decode draft
+                                #   shortlist), targets outside it skipped; 0 = full vocabulary
+  mtp_kl_alpha: 0.0             # MTP head loss = (1 - a) CE + a KL(main || head), the main head detached
 
 data:
   train_bin: data/train.bin
@@ -47,4 +50,5 @@ train:
   save_steps: []                # extra weights-only ckpt_{step}.pt (also evaluated there; no resume)
   save_every: 0                 # rolling out_dir/ckpt.pt every N steps for --resume (0 = only at the end)
   eval_batches: 20              # unused by MTPLM runs (they eval every val row); block-parallel and --draws only
+  eval_vocab: 0                 # MTP runs: also val/mtp{k}_sl_* over the top-K train tokens (mtp_vocab wins)
   out_dir: checkpoints/mtp_mini_fast

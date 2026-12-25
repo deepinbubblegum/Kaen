@@ -6,6 +6,7 @@ import sys
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from kaen.models import mtp
 from kaen.models.blocks import Attention
@@ -561,6 +562,149 @@ def test_mtp_ce_frac_subsamples_mtp_heads_in_training_only(monkeypatch):
     assert sizes == full
 
 
+def shortlist_ids(k: int = 24) -> torch.Tensor:
+    """k of the V ids in a fixed random order (not sorted, not 0..k-1), so some targets fall outside."""
+    return torch.randperm(V - 1, generator=torch.Generator().manual_seed(3))[:k] + 1
+
+
+def masked_head_ce(logits: torch.Tensor, target: torch.Tensor, ids: torch.Tensor):
+    """Reference shortlist CE without slicing: every logit outside ids at -inf, targets outside ids skipped.
+    Returns (mean CE, accuracy over the kept targets, kept mask)."""
+    mask = torch.full((logits.shape[-1],), float("-inf"))
+    mask[ids] = 0
+    inside = torch.isin(target, ids)
+    masked = logits + mask
+    ce = F.cross_entropy(masked, torch.where(inside, target, -100))
+    return ce, (masked.argmax(-1) == target)[inside].float().mean(), inside
+
+
+@pytest.mark.parametrize("backend", ["custom_chunked", "plain"])
+def test_mtp_shortlist_ce_matches_masked_full_vocab_reference(backend):
+    """mtp_vocab: the head's CE over lm_head.weight[ids] equals full-vocab CE with the other logits at -inf,
+    targets outside the shortlist skipped (mean over the rest). Every gradient, the tied weight's included,
+    matches a reference that never slices: index_select's backward adds each row back into lm_head.weight."""
+    ids = torch.randint(1, V, (3, 21), generator=torch.Generator().manual_seed(11))
+    sl, T = shortlist_ids(), ids.shape[1] - 1
+    model = tiny(1, ce_backend=backend, ce_chunk=7, mtp_vocab=len(sl))
+    model.set_shortlist(sl)
+    loss, _ = model(ids)
+    loss.backward()
+    got = {n: p.grad.clone() for n, p in model.named_parameters()}
+    ref = tiny(1, ce_chunk=7)  # same seed, same weights
+    h0 = ref.trunk(ids[:, :-1])
+    main = F.cross_entropy(ref.lm_head(ref.norm(h0)).flatten(0, 1), ids[:, 1:].flatten())
+    (h1,) = ref.mtp_hiddens(h0, ids)
+    head, acc, inside = masked_head_ce(ref.lm_head(ref.mtp[0].out_norm(h1[:, : T - 1])).flatten(0, 1),
+                                       ids[:, 2:].flatten(), sl)
+    assert 0 < inside.sum() < len(inside)  # both kinds of target occur
+    (main + ref.mtp_lambda * head).backward()
+    torch.testing.assert_close(loss, main + ref.mtp_lambda * head)
+    torch.testing.assert_close(model.last["mtp1"][0], head)
+    torch.testing.assert_close(model.last["mtp1"][1].float(), acc)
+    for n, p in ref.named_parameters():
+        torch.testing.assert_close(got[n], p.grad, atol=1e-6, rtol=1e-4, msg=n)
+    with pytest.raises(AssertionError, match="set_shortlist"):  # never a silent full-vocab run
+        tiny(1, mtp_vocab=8)(ids)
+
+
+def test_eval_reports_the_head_on_the_shortlist_and_keeps_the_full_vocab_metric():
+    ids = torch.randint(1, V, (3, 21), generator=torch.Generator().manual_seed(12))
+    sl, T = shortlist_ids(), ids.shape[1] - 1
+    model = tiny(1, ce_chunk=7).eval()
+    with torch.no_grad():
+        model(ids)
+        full = dict(model.last)
+        model.set_shortlist(sl)
+        model(ids)
+        (h1,) = model.mtp_hiddens(model.trunk(ids[:, :-1]), ids)
+        ce, acc, _ = masked_head_ce(model.lm_head(model.mtp[0].out_norm(h1[:, : T - 1])).flatten(0, 1),
+                                    ids[:, 2:].flatten(), sl)
+    assert full.keys() == {"main", "mtp1"} and model.last.keys() == {"main", "mtp1", "mtp1_sl"}
+    for k in full:  # val/loss and val/mtp1_* stay the full-vocabulary numbers
+        torch.testing.assert_close(model.last[k][0], full[k][0])
+    torch.testing.assert_close(model.last["mtp1_sl"][0], ce)
+    torch.testing.assert_close(model.last["mtp1_sl"][1].float(), acc)
+
+
+def test_linear_kl_matches_kl_div_and_gives_gradient_to_the_student_only():
+    g = torch.Generator().manual_seed(13)
+    x, t, w = torch.randn(10, 32, generator=g), torch.randn(10, 32, generator=g), torch.randn(V, 32, generator=g)
+    xs, ts, ws = (a.clone().requires_grad_() for a in (x, t, w))
+    kl = mtp._custom_kl(xs, ts, ws, 4)  # 3 chunks
+    kl.backward()
+    assert ts.grad is None and ws.grad is None  # the teacher side gets nothing, even when it asks for gradients
+    xr = x.clone().requires_grad_()
+    ref = F.kl_div(F.log_softmax(xr @ w.T, -1), F.log_softmax(t @ w.T, -1), log_target=True, reduction="sum")
+    ref.backward()
+    torch.testing.assert_close(kl, ref)
+    torch.testing.assert_close(xs.grad, xr.grad)
+
+
+@pytest.mark.parametrize("alpha,frac", [(0.5, 1.0), (0.5, 0.5), (1.0, 1.0)])
+def test_mtp_kl_distillation_matches_reference_with_a_detached_teacher(alpha, frac, monkeypatch):
+    """Head loss (1 - a) CE + a KL(main || head) on the same (subsampled) positions. The teacher is the main
+    head at i + 1 (it predicts head 1's target at i), detached with lm_head.weight: the reference detaches both,
+    so equal gradients for every trunk / norm / lm_head parameter mean no KL gradient reached the main head."""
+    seen = []
+    real = mtp._custom_kl
+    monkeypatch.setattr(mtp, "_custom_kl", lambda x, t, w, c: seen.append((t.requires_grad, w.requires_grad)) or
+                        real(x, t, w, c))
+    ids = torch.randint(1, V, (3, 21), generator=torch.Generator().manual_seed(14))
+    T = ids.shape[1] - 1
+    model = tiny(1, ce_backend="custom_chunked", ce_chunk=7, mtp_kl_alpha=alpha, mtp_ce_frac=frac)
+    torch.manual_seed(5)
+    loss, _ = model(ids)
+    loss.backward()
+    assert seen == [(False, False)]  # one KL call (head 1), teacher and weight detached
+    got = {n: p.grad.clone() for n, p in model.named_parameters()}
+    ref = tiny(1, ce_chunk=7)
+    torch.manual_seed(5)
+    h0 = ref.trunk(ids[:, :-1])
+    main = F.cross_entropy(ref.lm_head(ref.norm(h0)).flatten(0, 1), ids[:, 1:].flatten())
+    (h1,) = ref.mtp_hiddens(h0, ids)
+    x = ref.mtp[0].out_norm(h1[:, : T - 1]).flatten(0, 1)
+    t = ref.norm(h0[:, 1:T]).detach().flatten(0, 1)
+    tgt = ids[:, 2:].flatten()
+    if frac < 1.0:  # the model's randperm, drawn from the same RNG state
+        keep = torch.randperm(len(tgt))[: max(1, round(len(tgt) * frac))]
+        x, t, tgt = x[keep], t[keep], tgt[keep]
+    W = ref.lm_head.weight
+    ce = F.cross_entropy(F.linear(x, W), tgt)
+    kl = F.kl_div(F.log_softmax(F.linear(x, W.detach()), -1), F.log_softmax(F.linear(t, W.detach()), -1),
+                  log_target=True, reduction="batchmean")
+    total = main + ref.mtp_lambda * ((1 - alpha) * ce + alpha * kl)
+    total.backward()
+    torch.testing.assert_close(loss, total)
+    torch.testing.assert_close(model.last["mtp1"][0], ce)  # logged: the head's CE alone
+    torch.testing.assert_close(model.last["mtp1_kl"][0], kl)
+    for n, p in ref.named_parameters():
+        torch.testing.assert_close(got[n], p.grad, atol=1e-6, rtol=1e-4, msg=n)
+    model.eval()
+    with torch.no_grad():
+        model(ids)
+    assert model.last.keys() == {"main", "mtp1"}  # eval: no KL, the same val metrics as any run
+
+
+@needs_cuda
+def test_shortlist_ce_and_kl_under_fp16_autocast_match_fp32():
+    """The Kaggle T4 path: fp16 autocast, 16-bit matmuls with fp32 softmaxes, for both new head losses at once."""
+    torch.backends.cuda.matmul.allow_tf32 = False
+    ids = torch.randint(1, V, (3, 30), generator=torch.Generator().manual_seed(16)).cuda()
+    sl, runs = shortlist_ids().cuda(), []
+    for dtype in (None, torch.float16):
+        model = tiny(1, ce_backend="custom_chunked", ce_chunk=16, mtp_vocab=len(sl), mtp_kl_alpha=0.5).cuda()
+        model.set_shortlist(sl)
+        runs.append(ce_run(model, ids, dtype=dtype))
+    (l0, _, h0, g0), (l1, _, h1, g1) = runs
+    torch.testing.assert_close(l1, l0, atol=1e-2, rtol=1e-2)
+    assert h1.keys() == h0.keys() == {"main", "mtp1", "mtp1_kl"}
+    for k in h0:
+        torch.testing.assert_close(h1[k], h0[k], atol=1e-2, rtol=1e-2)
+    for n in g0:
+        rel = ((g1[n] - g0[n]).norm() / g0[n].norm().clamp_min(1e-12)).item()
+        assert torch.isfinite(g1[n]).all() and rel < 2e-2, (n, rel)
+
+
 @pytest.mark.skipif(liger_ce() is None, reason="torch.compile on CUDA needs Linux + Triton (liger present)")
 @pytest.mark.parametrize("backend", ["custom_chunked", "liger", "plain"])
 def test_compiled_training_step_matches_eager(backend):
@@ -698,3 +842,28 @@ def test_resume_continues_from_the_rolling_checkpoint(tmp_path):
     ck3, _, _ = _train(tmp_path, "steps", 1, 4, "train.save_steps=[3]")
     small = torch.load(tmp_path / "steps" / "ckpt_3.pt", weights_only=False)  # extra checkpoints: weights only
     assert small["step"] == 3 and "optimizer" not in small and small["model"].keys() == ck3["model"].keys()
+
+
+@pytest.mark.slow  # trains in subprocesses (~20 s): pytest -m slow, or the Kaggle CPU notebook
+def test_trainer_builds_the_decode_shortlist_for_mtp_vocab_and_eval_vocab(tmp_path):
+    """The trainer's shortlist is frequency_shortlist(token_counts(train.bin)), the one bench_mtp_decode.py
+    --draft-vocab builds; mtp_vocab trains the head on it, eval_vocab only adds val/mtp1_sl_*; KL runs log
+    mtp1_kl. The checkpoints rebuild the way the bench does (MTPLM(**config), strict load)."""
+    from kaen.utils.shortlist import frequency_shortlist, token_counts
+    g = torch.Generator().manual_seed(15)
+    for split in ("train", "val"):  # skewed ids, so the top 16 cover a clear share
+        (torch.randint(1, 64, (4000,), generator=g) % torch.randint(8, 64, (4000,), generator=g) + 1).to(
+            torch.int16).numpy().tofile(tmp_path / f"{split}.bin")
+    counts = token_counts(str(tmp_path / "train.bin"), 64)
+    share = f"{counts[frequency_shortlist(counts, 16)].sum() / counts.sum():.1%}"
+    data = ["data.synthetic=false", f"data.train_bin={tmp_path / 'train.bin'}", f"data.val_bin={tmp_path / 'val.bin'}",
+            "model.mtp_depth=1"]
+    for name, extra, note in [("sl", ["model.mtp_vocab=16"], "MTP head CE on it"),
+                              ("kl", ["model.mtp_kl_alpha=0.5", "train.eval_vocab=16"], "eval only")]:
+        ck, rec, log = _train(tmp_path, name, 1, 4, *data, *extra)
+        assert f"[mtp] shortlist top 16: {share} of train tokens | {note}" in log, log
+        assert ("mtp1_kl" in log) == (name == "kl") and "top-16 loss" in log
+        ev = [r for r in rec if "val/loss" in r]
+        assert ev and all({"val/mtp1_loss", "val/mtp1_sl_loss", "val/mtp1_sl_acc"} <= r.keys() for r in ev)
+        model = MTPLM(**{k: v for k, v in ck["config"]["model"].items() if k != "block_size"})
+        model.load_state_dict(strip_prefix(ck["model"]))  # strict: the shortlist buffers aren't saved
