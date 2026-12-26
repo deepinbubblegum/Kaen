@@ -81,6 +81,7 @@ def fake_bench_json(cmd, log):
     rows = []
     for e in engines:
         pre, base = ("" if e == "eager" else e + " "), {"eager": 150.0, "static": 140.0, "graph": 600.0}[e]
+        base *= 0.98 if "_on_" in arg(cmd, "--json")[0] and "/gpu1/" in arg(cmd, "--ckpt")[0] else 1  # DEV_XBENCH's A/B
         for st in sets:
             n = N.get(st, 1)
             rows.append(dict(set=st, decoder=pre + "AR", engine=e, k=0, vocab=0, n=n, same=n,
@@ -196,14 +197,15 @@ class FakeSubprocess:  # pip / version probe of P2s: never touch this machine's 
 
 
 # DEV sections written for older Settings defaults run on round 14's (the last ones they all passed on), then their own
-DEV_BASE = ('DEV_N = DEV_FROM_STEP = 4500\nAR_ARGS = ["model.mtp_depth=0", "train.eval_every=500", "train.seed=1338"]\n'
+DEV_OFF = 'DEV_FP32 = []\nDEV_XBENCH = {}\n'  # round 19's lane extras: off for the sections of the rounds before it
+DEV_BASE = DEV_OFF + ('DEV_N = DEV_FROM_STEP = 4500\nAR_ARGS = ["model.mtp_depth=0", "train.eval_every=500", "train.seed=1338"]\n'
             'DEV_GPU0_ARGS = AR_ARGS + ["train.max_steps=5000"]\n'
             'DEV_GPU1_ARGS = AR_ARGS + ["train.optimizer=muon", "train.muon_ns_dtype=fp16"]\nDEV_PROFILE = DEV_PROFILE_FP32 = []\n')
 
 
-def phase(name, extra="", base=True):
+def phase(name, extra="", base=True):  # DEV, base: True = DEV_BASE (round 14), False = DEV_OFF, None = the Settings as they are
     ns = {}
-    extra = (DEV_BASE if name == "DEV" and base else "") + extra
+    extra = ({True: DEV_BASE, False: DEV_OFF, None: ""}[base] if name == "DEV" else "") + extra
     exec(re.sub(r'^PHASE = "\w+"', f'PHASE = "{name}"', settings, flags=re.M) + "\n" + extra, ns)
     assert ns["PHASE"] == name
     exec("import glob, hashlib, importlib.util, json, math, os, re, shutil, signal, statistics, subprocess, sys, "
@@ -709,11 +711,13 @@ assert f"input @gpu1: {ck1} | step 4500 | mtp_depth 0" in txt and "input @gpu0" 
 assert "@gpu1 |   3.9239 | -       |  4500 |     837 |" in txt and "of @gpu1's 837 s for 4500" in txt, txt
 assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
 assert "[value residual]" not in txt, txt  # no lambdas without value_residual
-print("\n================ DEV 2lane, the Settings defaults (round 18: Muon baseline | + value_residual, seed 1338, AR 4500) ================")
+print("\n================ DEV 2lane, round 18 (Muon baseline | + value_residual, seed 1338, AR 4500) ================")
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    d18 = phase("DEV", base=False)  # Settings as they are; no input: nothing reads @lanes
+    d18 = phase("DEV", 'DEV_N = 4500\nAR_ARGS = ["model.mtp_depth=0", "train.eval_every=500", "train.seed=1338"]\nMUON = '
+                'AR_ARGS + ["train.optimizer=muon", "train.muon_ns_dtype=fp16"]\nDEV_GPU0_ARGS = MUON\n'
+                'DEV_GPU1_ARGS = MUON + ["model.value_residual=true"]', base=False)  # round 18's Settings; no input
 print(buf.getvalue())
 c, txt = dict(CMDS), buf.getvalue()
 assert LANES[-2:] == [{"0": ["gpu0"], "1": ["gpu1"]}, {}], LANES[-2:]  # both train side by side; no bench (AR lanes)
@@ -737,4 +741,51 @@ lam = " | ".join(f"{l} {0.5 + l / 100:.3f}/{0.5 - l / 100:.3f}" for l in range(1
 assert f"gpu1 [value residual] v_lambda (own v / v1) per block: {lam}\n" in txt and "gpu0 [value residual]" not in txt, txt
 assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
 
+print("\n================ DEV 2lane, the Settings defaults (round 19: D=3 Muon heads on round 18's @gpu0 | @gpu1 + same-GPU bench) ================")
+IN19 = f"{OUT}/input19/round18-output"  # round 18's output: gpu0 the Muon baseline, gpu1 + value_residual, both at 4500
+for lane, loss in (("gpu0", 3.9251), ("gpu1", 3.8665)):
+    os.makedirs(f"{IN19}/checkpoints/DEV/{lane}")
+    json.dump({"model": 1, "step": 4500, "config": {"model": {"mtp_depth": 0}}}, open(f"{IN19}/checkpoints/DEV/{lane}/ckpt.pt", "w"))
+    with open(f"{IN19}/checkpoints/DEV/{lane}/metrics.jsonl", "w") as m:
+        for s in range(500, 4501, 500):
+            m.write(json.dumps({"step": s, "train_time": s * 0.18, "val/loss": loss + 0.3 * (1 - s / 4500), "val/acc": 0.3}) + "\n")
+json.dump({"runs": {}}, open(f"{IN19}/results_DEV.json", "w"))
+CMDS.clear()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    d19 = phase("DEV", f'DEV_FROM = "{OUT}/input19"', base=None)  # the Settings as they are, the input attached
+print(buf.getvalue())
+c, txt = dict(CMDS), buf.getvalue()
+# phase 1: each lane trains its heads, then its own benches; phase 2 (every lane done): GPU1 benches both checkpoints
+assert LANES[-2:] == [{"0": ["gpu0", "gpu0_bench"], "1": ["gpu1", "gpu1_bench", "gpu1_fp32_bench"]},
+                      {"1": ["gpu0_on_gpu1_bench", "gpu1_on_gpu1_bench"]}], LANES[-2:]
+assert all(d19["status"].values()) and len(c) == 7, (sorted(c), d19["status"])
+for n in ("gpu0", "gpu1"):  # one recipe, one seed: Muon heads on that lane's own round-18 trunk
+    ck = f"{IN19}/checkpoints/DEV/{n}/ckpt.pt"
+    assert last(c[n], "train.init_from") == f"train.init_from={ck}" and "train.freeze_trunk=true" in c[n], c[n]
+    assert last(c[n], "train.seed") == "train.seed=1338" and last(c[n], "model.mtp_depth") == "model.mtp_depth=3", c[n]
+    assert last(c[n], "train.optimizer") == "train.optimizer=muon" and last(c[n], "train.muon_ns_dtype") == "train.muon_ns_dtype=fp16"
+    assert last(c[n], "model.mtp_vocab") == "model.mtp_vocab=8192" and last(c[n], "model.mtp_ce_frac") == "model.mtp_ce_frac=1.0"
+    assert last(c[n], "train.lr") == "train.lr=3e-3" and last(c[n], "train.max_steps") == "train.max_steps=2600"
+    assert last(c[n], "train.warmup_steps") == "train.warmup_steps=50" and not any(x.startswith("train.muon_lr=") for x in c[n])
+    assert sorted(map(int, d19["runs"][n]["evals"])) == [500, 1000, 1500, 2000, 2500, 2600], d19["runs"][n]["evals"]
+    for job in (f"{n}_bench", f"{n}_on_gpu1_bench"):  # the lane's own heads, fp16, k = 1..3, 40 contexts
+        assert arg(c[job], "--ckpt") == [f"{OUT}/checkpoints/DEV/{n}/ckpt.pt"] and arg(c[job], "--amp-dtype") == ["fp16"], c[job]
+        assert arg(c[job], "--draft-k") == ["1", "2", "3"] and arg(c[job], "--real") == ["40"] and arg(c[job], "--engine") == ["graph"]
+    assert arg(c[f"{n}_on_gpu1_bench"], "--json")[0].endswith(f"/{n}_on_gpu1_bench.json")
+    assert f"{n} from @{n} (frozen trunk" in txt, txt
+assert last(c["gpu1"], "model.value_residual") == "model.value_residual=true"
+assert not any(x.startswith("model.value_residual=") for x in c["gpu0"]), c["gpu0"]
+f32 = c["gpu1_fp32_bench"]
+assert arg(f32, "--amp-dtype") == ["fp32"] and arg(f32, "--ckpt") == arg(c["gpu1_bench"], "--ckpt") and arg(f32, "--real") == ["40"]
+assert sorted(d19["inputs"]) == ["@gpu0", "@gpu1"] and d19["inputs"]["@gpu1"]["eval"]["val/loss"] == 3.8665
+assert sorted(d19["bench"]) == ["gpu0", "gpu0_on_gpu1", "gpu1", "gpu1_fp32", "gpu1_on_gpu1"] and d19["profile"] == {}
+assert "gpu0_on_gpu1 fp16 graph decode, 40 val contexts" in txt and "gpu1_fp32 fp32 graph decode" in txt, txt
+ab = txt.split("same-GPU decode A/B on gpu1's GPU: ms per step", 1)[1].splitlines()
+assert "vs @gpu0's checkpoint" in ab[0] and not ab[5].startswith("  graph"), ab  # AR, k=1..3
+ab = ab[:5]
+assert ab[1] == "  graph AR         | gpu0 1.667 ms (+0.0%),  600.0 tok/s | gpu1 1.701 ms (+2.0%),  588.0 tok/s", ab[1]
+assert all("(+2.0%)" in r for r in ab[1:]), ab
+assert "gpu1 [value residual] v_lambda (own v / v1) per block" in txt and "gpu0 [value residual]" not in txt, txt
+assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
 print("\nDRY RUN OK")

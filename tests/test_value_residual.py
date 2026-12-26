@@ -225,12 +225,19 @@ def test_fp16_static_decoder_with_large_lambdas_drifts_no_more_than_autocast():
         assert (out == ar_greedy(m, ids[None, :30], 20)).float().mean() > 0.9  # fp16 rounding may flip a near tie
 
 
-@pytest.mark.slow  # trains in a subprocess (~15 s): pytest -m slow, or the Kaggle CPU notebook
+@pytest.mark.slow  # trains in subprocesses (~30 s): pytest -m slow, or the Kaggle CPU notebook
 def test_trainer_takes_value_residual_and_prints_the_lambdas(tmp_path):
     """--set model.value_residual=true reaches the model (the checkpoint holds v_lambda) and the run ends with
-    each block's v_lambda printed, for the notebook to show."""
+    each block's v_lambda printed, for the notebook to show; MTP heads then train on that frozen trunk."""
     ck, _, log = _train(tmp_path, "vr", 1, 4, "model.value_residual=true", "model.mtp_depth=0")
     assert sorted(k for k in ck["model"] if "v_lambda" in k) == ["layers.1.attn.v_lambda"]
     a, b = ck["model"]["layers.1.attn.v_lambda"].tolist()
     assert f"[value residual] v_lambda (own v / v1) per block: 1 {a:.3f}/{b:.3f}\n" in log, log
     assert (a, b) != (0.5, 0.5)  # it learned
+    # round 19: Muon MTP heads on that frozen value_residual trunk (init_from needs model.value_residual=true)
+    heads = ["model.value_residual=true", "model.mtp_depth=2", "model.mtp_vocab=16", "train.freeze_trunk=true",
+             "train.optimizer=muon", f"train.init_from={tmp_path / 'vr' / 'ckpt.pt'}"]
+    hk, _, log = _train(tmp_path, "heads", 1, 4, *heads)
+    assert "every trunk weight loaded, MTP heads 1, 2 fresh" in log and "trunk frozen" in log, log
+    assert all(torch.equal(hk["model"][k], v) for k, v in ck["model"].items())  # v_lambda included: frozen
+    assert f"[value residual] v_lambda (own v / v1) per block: 1 {a:.3f}/{b:.3f}\n" in log, log
