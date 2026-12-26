@@ -131,7 +131,8 @@ def fake_run(cmd, log, gpus="0", timeout=900):
         # muon in v2-B since 2026-12-26, is not read): fake numbers only, upgrade if a section asserts a flagless Muon lane
         muon = kv.get("train.optimizer") == "muon"
         s *= (0.8 if comp else 1) * (0.9 if lig else 1) * (1.03 if muon else 1)
-        base = (4.70 if ar else 4.66) + (seed - 1337) * 0.004 - 0.05 * (steps > 4500) - 0.03 * muon
+        vres = kv.get("model.value_residual") == "true"  # the fake gives it -0.01 and prints learned lambdas
+        base = (4.70 if ar else 4.66) + (seed - 1337) * 0.004 - 0.05 * (steps > 4500) - 0.03 * muon - 0.01 * vres
         os.makedirs(out, exist_ok=True)
         every = int(kv.get("train.eval_every", 1500))
         ev_steps = sorted({x for x in range(every, steps + 1, every)} | {steps} |
@@ -150,6 +151,8 @@ def fake_run(cmd, log, gpus="0", timeout=900):
         lines += [f"[time] step 1 (compile + warmup) {60.0 if comp else 3.0}s | steady {s:.3f} s/step over steps 11..{steps} | "
                   f"{8192 / s:,.0f} tok/s\n",
                   f"[time] training wall-clock (eval excluded) {steps * s:.1f}s for steps 1..{steps}\n",
+                  *(["[value residual] v_lambda (own v / v1) per block: " + " | ".join(
+                      f"{l} {0.5 + l / 100:.3f}/{0.5 - l / 100:.3f}" for l in range(1, 16)) + "\n"] if vres else []),
                   f"[amp] fp16 GradScaler: 1 of {steps} steps skipped (inf/NaN gradients), final scale 32768\n",
                   "[mem] peak per GPU (allocated/reserved): " + ("1.6/2.0G, 1.6/2.0G" if ddp else "2.10/2.75G") + "\n"]
         json.dump({"model": 1, "optimizer": 2, "scheduler": 3, "scaler": 4, **({"muon": 5} if muon else {}), "step": steps,
@@ -666,7 +669,7 @@ assert f"gpu1  | {r1['eval']['val/loss']:8.4f} | {gap} |  4500 | {r1['eval']['tr
 gaps = " | ".join(f"{s} {r1['evals'][str(s)]['val/loss'] - r0['evals'][str(s)]['val/loss']:+.4f}" for s in range(500, 4501, 500))
 assert f"gpu1 - AR by step: {gaps}\n" in txt, txt  # the same schedule: every eval, to the last step, no cut note
 assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
-print("\n================ DEV 2lane, the Settings defaults (round 17: D=3 heads AdamW | Muon on round 14's @gpu1) ================")
+print("\n================ DEV 2lane, round 17 (D=3 heads AdamW | Muon on round 14's @gpu1) ================")
 IN17 = f"{OUT}/input17/round14-output"  # round 14's output: gpu0 AdamW at 5000 (not read), gpu1 Muon at 4500
 for lane, loss, steps in (("gpu0", 4.0211, 5000), ("gpu1", 3.9239, 4500)):
     os.makedirs(f"{IN17}/checkpoints/DEV/{lane}")
@@ -678,7 +681,11 @@ json.dump({"runs": {}}, open(f"{IN17}/results_DEV.json", "w"))
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    d17 = phase("DEV", f'DEV_FROM = "{OUT}/input17"', base=False)  # Settings as they are, the input attached
+    d17 = phase("DEV", f'DEV_FROM = "{OUT}/input17"\nDEV_N = 2600\nDEV_FROM_STEP = 4500\nHEADS = ["model.mtp_depth=3", '
+                '"model.mtp_ce_frac=1.0", "model.mtp_vocab=8192", "train.freeze_trunk=true", "train.warmup_steps=50", '
+                '"train.eval_every=500", "train.lr=3e-3", "train.seed=1338", "train.init_from=@gpu1"]\n'
+                'DEV_GPU0_ARGS = HEADS\nDEV_GPU1_ARGS = HEADS + ["train.optimizer=muon", "train.muon_ns_dtype=fp16"]',
+                base=False)  # round 17's Settings, the input attached
 print(buf.getvalue())
 c, txt, ck1 = dict(CMDS), buf.getvalue(), f"{IN17}/checkpoints/DEV/gpu1/ckpt.pt"
 assert LANES[-2:] == [{"0": ["gpu0", "gpu0_bench"], "1": ["gpu1", "gpu1_bench"]}, {}], LANES[-2:]  # fp16 bench only
@@ -700,6 +707,34 @@ assert sorted(d17["inputs"]) == ["@gpu1"] and d17["inputs"]["@gpu1"]["eval"]["va
 assert sorted(d17["bench"]) == ["gpu0", "gpu1"] and d17["profile"] == {} and d17["probe"] == {}
 assert f"input @gpu1: {ck1} | step 4500 | mtp_depth 0" in txt and "input @gpu0" not in txt, txt  # gpu0 at 5000: unread
 assert "@gpu1 |   3.9239 | -       |  4500 |     837 |" in txt and "of @gpu1's 837 s for 4500" in txt, txt
+assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
+assert "[value residual]" not in txt, txt  # no lambdas without value_residual
+print("\n================ DEV 2lane, the Settings defaults (round 18: Muon baseline | + value_residual, seed 1338, AR 4500) ================")
+CMDS.clear()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    d18 = phase("DEV", base=False)  # Settings as they are; no input: nothing reads @lanes
+print(buf.getvalue())
+c, txt = dict(CMDS), buf.getvalue()
+assert LANES[-2:] == [{"0": ["gpu0"], "1": ["gpu1"]}, {}], LANES[-2:]  # both train side by side; no bench (AR lanes)
+assert sorted(c) == ["gpu0", "gpu1"] and all(d18["status"].values()), (sorted(c), d18["status"])
+for n in ("gpu0", "gpu1"):  # one seed, one recipe (round 14's Muon lane); only value_residual differs
+    assert last(c[n], "train.seed") == "train.seed=1338" and last(c[n], "model.mtp_depth") == "model.mtp_depth=0", c[n]
+    assert last(c[n], "train.optimizer") == "train.optimizer=muon" and last(c[n], "train.muon_ns_dtype") == "train.muon_ns_dtype=fp16"
+    assert last(c[n], "train.max_steps") == "train.max_steps=4500" and last(c[n], "train.eval_every") == "train.eval_every=500"
+    assert not any(x.startswith(("train.muon_lr=", "train.lr=")) for x in c[n]), c[n]
+    assert "train.schedule=wsd" in c[n] and last(c[n], "train.decay_frac") == "train.decay_frac=0.2", c[n]
+    assert sorted(map(int, d18["runs"][n]["evals"])) == list(range(500, 4501, 500)) and d18["runs"][n]["eval"]["step"] == 4500
+assert last(c["gpu1"], "model.value_residual") == "model.value_residual=true"
+assert not any(x.startswith("model.value_residual=") for x in c["gpu0"]), c["gpu0"]  # the config's false
+r0, r1 = d18["runs"]["gpu0"], d18["runs"]["gpu1"]
+assert d18["base"] == [r0["s_step"], r0["eval"]["val/loss"]] and d18["inputs"] == {} and d18["bench"] == {} and d18["profile"] == {}
+gap = f"{r1['eval']['val/loss'] - r0['eval']['val/loss']:+.4f}"
+assert gap == "-0.0100" and f"gpu1  | {r1['eval']['val/loss']:8.4f} | {gap} |  4500 |" in txt, txt
+gaps = " | ".join(f"{s} {r1['evals'][str(s)]['val/loss'] - r0['evals'][str(s)]['val/loss']:+.4f}" for s in range(500, 4501, 500))
+assert f"gpu1 - AR by step: {gaps}\n" in txt, txt
+lam = " | ".join(f"{l} {0.5 + l / 100:.3f}/{0.5 - l / 100:.3f}" for l in range(1, 16))
+assert f"gpu1 [value residual] v_lambda (own v / v1) per block: {lam}\n" in txt and "gpu0 [value residual]" not in txt, txt
 assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
 
 print("\nDRY RUN OK")
