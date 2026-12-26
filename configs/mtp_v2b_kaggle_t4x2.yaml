@@ -10,7 +10,8 @@ model:
   n_heads: 4
   n_kv_heads: 2
   qk_norm: true
-  value_residual: false         # ResFormer: trunk blocks 1.. mix block 0's values in (learned v_lambda, no wd)
+  value_residual: true          # ResFormer: trunk blocks 1.. mix block 0's values in (learned v_lambda, no wd);
+                                #   on since DEV rounds 18-19 (trunk -0.059, heads -0.05..-0.06; decode +2.6% per step)
   scaled_residual_init: true
   max_seq_len: 1024
   tie_weights: true

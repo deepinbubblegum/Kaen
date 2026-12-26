@@ -13,7 +13,7 @@ from kaen.utils.kv_cache import KVCache
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 from test_mtp import V, _train, needs_cuda, periodic_model, tiny  # noqa: E402
-from train_ar_baseline import make_optimizer  # noqa: E402
+from train_ar_baseline import load_config, make_optimizer  # noqa: E402
 
 N = 60
 TC = {"weight_decay": 0.1, "lr": 1e-2, "betas": [0.9, 0.95], "fused_adamw": False, "muon_ns_dtype": "fp32"}
@@ -223,6 +223,20 @@ def test_fp16_static_decoder_with_large_lambdas_drifts_no_more_than_autocast():
     out, _ = StaticDecoder(m, 20, speculative=True, dtype=torch.float16, max_len=120)(ids[None, :30])  # graphs, T = 2
     with torch.autocast("cuda", dtype=torch.float16):
         assert (out == ar_greedy(m, ids[None, :30], 20)).float().mean() > 0.9  # fp16 rounding may flip a near tie
+
+
+def test_v2b_config_defaults_to_value_residual():
+    """configs/mtp_v2b_kaggle_t4x2.yaml (the 22M recipe) builds the value_residual model unless told otherwise (rounds
+    18-19): v_lambda on trunk blocks 1..15 only; --set model.value_residual=false gives the plain model.
+    configs/mtp_mini_fast.yaml (the CPU tests' trainer config) stays off."""
+    cfg = lambda name, *sets: load_config(os.path.join(os.path.dirname(__file__), "..", "configs", name), list(sets))  # noqa: E731
+    mc = cfg("mtp_v2b_kaggle_t4x2.yaml")["model"]
+    assert mc["value_residual"] is True and mc["n_layers"] == 16, mc
+    lam = [n for n, _ in MTPLM(**mc).named_parameters() if "v_lambda" in n]
+    assert lam == [f"layers.{l}.attn.v_lambda" for l in range(1, 16)], lam
+    off = MTPLM(**cfg("mtp_v2b_kaggle_t4x2.yaml", "model.value_residual=false")["model"])
+    assert not any("v_lambda" in n for n, _ in off.named_parameters())
+    assert cfg("mtp_mini_fast.yaml")["model"]["value_residual"] is False
 
 
 @pytest.mark.slow  # trains in subprocesses (~30 s): pytest -m slow, or the Kaggle CPU notebook
