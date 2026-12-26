@@ -68,7 +68,7 @@ class Attention(nn.Module):
     """Multi-head / grouped-query attention with RoPE, optional explicit positions and past KV."""
 
     def __init__(self, d_model: int, n_heads: int, dropout: float = 0.0, max_seq_len: int = 4096,
-                 n_kv_heads: int | None = None, qk_norm: bool = False):
+                 n_kv_heads: int | None = None, qk_norm: bool = False, value_residual: bool = False):
         super().__init__()
         n_kv_heads = n_kv_heads or n_heads
         assert d_model % n_heads == 0 and n_heads % n_kv_heads == 0
@@ -83,12 +83,16 @@ class Attention(nn.Module):
         # so checkpoints saved without it load unchanged.
         self.q_norm = RMSNorm(self.head_dim) if qk_norm else None
         self.k_norm = RMSNorm(self.head_dim) if qk_norm else None
+        # value_residual (ResFormer): v = v_lambda[0] * v + v_lambda[1] * v1, v1 = the first block's values of the
+        # same tokens. 1D: AdamW without weight decay. Off = no extra weights (checkpoints load unchanged).
+        self.v_lambda = nn.Parameter(torch.tensor([0.5, 0.5])) if value_residual else None
 
     def forward(self, x: torch.Tensor, attn_mask: torch.Tensor | None = None, is_causal: bool = False,
-                position_ids: torch.Tensor | None = None, past_kv: KV | None = None):
-        """attn_mask: bool [Tq, Tk] (True = may attend), Tk = past + Tq.
+                position_ids: torch.Tensor | None = None, past_kv: KV | None = None, v1: torch.Tensor | None = None):
+        """attn_mask: bool [Tq, Tk] (True = may attend), Tk = past + Tq. v1: [B, H_kv, T, Dh], the first block's
+        values of these tokens (value_residual), mixed in at H_kv heads, before the GQA repeat and the cache.
 
-        Returns (output [B, T, C], new_kv) where new_kv holds only this call's keys/values.
+        Returns (output [B, T, C], new_kv) where new_kv holds only this call's keys/values (values mixed).
         """
         B, T, C = x.shape
         H, Hkv, Dh = self.n_heads, self.n_kv_heads, self.head_dim
@@ -96,6 +100,8 @@ class Attention(nn.Module):
         q = q.view(B, T, H, Dh).transpose(1, 2)
         k = k.view(B, T, Hkv, Dh).transpose(1, 2)
         v = v.view(B, T, Hkv, Dh).transpose(1, 2)
+        if self.v_lambda is not None:
+            v = self.v_lambda[0] * v + self.v_lambda[1] * v1  # 0-dim fp32 x fp16: stays fp16 under autocast
         if self.q_norm is not None:
             q, k = self.q_norm(q), self.k_norm(k)
         if position_ids is None:
@@ -122,17 +128,18 @@ class TransformerBlock(nn.Module):
     """Pre-norm block. Bidirectional by default (is_causal=False)."""
 
     def __init__(self, d_model: int, n_heads: int, dropout: float = 0.0, max_seq_len: int = 4096,
-                 n_kv_heads: int | None = None, qk_norm: bool = False):
+                 n_kv_heads: int | None = None, qk_norm: bool = False, value_residual: bool = False):
         super().__init__()
         self.norm1 = RMSNorm(d_model)
-        self.attn = Attention(d_model, n_heads, dropout, max_seq_len, n_kv_heads, qk_norm)
+        self.attn = Attention(d_model, n_heads, dropout, max_seq_len, n_kv_heads, qk_norm, value_residual)
         self.norm2 = RMSNorm(d_model)
         self.mlp = SwiGLU(d_model)
         self.drop = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor, attn_mask: torch.Tensor | None = None, is_causal: bool = False,
-                position_ids: torch.Tensor | None = None, past_kv: KV | None = None, return_kv: bool = False):
-        h, new_kv = self.attn(self.norm1(x), attn_mask, is_causal, position_ids, past_kv)
+                position_ids: torch.Tensor | None = None, past_kv: KV | None = None, return_kv: bool = False,
+                v1: torch.Tensor | None = None):
+        h, new_kv = self.attn(self.norm1(x), attn_mask, is_causal, position_ids, past_kv, v1)
         x = x + self.drop(h)
         x = x + self.drop(self.mlp(self.norm2(x)))
         return (x, new_kv) if return_kv else x

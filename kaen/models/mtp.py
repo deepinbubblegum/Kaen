@@ -31,17 +31,21 @@ def causal_step(blocks, x: torch.Tensor, start: int = 0, cache: KVCache | None =
                 grad_checkpoint: bool = False) -> torch.Tensor:
     """Run `blocks` causally over positions start .. start+T-1. With a cache (holding exactly positions
     0 .. start-1) the new positions also attend to it, and their keys / values are appended to it.
-    grad_checkpoint: keep only each block's input for backward and recompute the block there."""
+    grad_checkpoint: keep only each block's input for backward and recompute the block there. Blocks with
+    value_residual mix in blocks[0]'s values of these tokens (its new kv: unmixed, as it has none)."""
     T = x.shape[1]
     assert (cache is None and start == 0) or (cache is not None and len(cache) == start)
     pos = torch.arange(start, start + T, device=x.device)
     mask = torch.ones(T, start + T, dtype=torch.bool, device=x.device).tril(start) if start and T > 1 else None
+    v1 = None
     for l, blk in enumerate(blocks):
         kw = dict(attn_mask=mask, is_causal=start == 0, position_ids=pos, past_kv=cache.get(l) if start else None,
-                  return_kv=True)
+                  return_kv=True, **({"v1": v1} if blk.attn.v_lambda is not None else {}))
         x, kv = checkpoint(blk, x, use_reentrant=False, **kw) if grad_checkpoint else blk(x, **kw)
         if cache is not None:
             cache.append(l, kv)
+        if l == 0:
+            v1 = kv[1]
     return x
 
 
@@ -190,11 +194,12 @@ class MTPLM(nn.Module):
                  max_seq_len: int = 1024, tie_weights: bool = True, mtp_depth: int = 0, mtp_lambda: float = 0.3,
                  ce_chunk: int = 2048, qk_norm: bool = False, grad_checkpoint: bool = False,
                  ce_backend: str = "auto", mtp_ce_frac: float = 1.0, scaled_residual_init: bool = False,
-                 mtp_vocab: int = 0):
+                 mtp_vocab: int = 0, value_residual: bool = False):
         super().__init__()
         self.tok_emb = nn.Embedding(vocab_size, d_model)
-        self.layers = nn.ModuleList(TransformerBlock(d_model, n_heads, 0.0, max_seq_len, n_kv_heads, qk_norm)
-                                    for _ in range(n_layers))
+        # value_residual: trunk blocks 1.. mix block 0's values in (learned v_lambda per block); MTP modules don't
+        self.layers = nn.ModuleList(TransformerBlock(d_model, n_heads, 0.0, max_seq_len, n_kv_heads, qk_norm,
+                                                     value_residual and l > 0) for l in range(n_layers))
         self.norm = RMSNorm(d_model)
         self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
         _init_weights(self)

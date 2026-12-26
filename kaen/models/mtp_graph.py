@@ -53,6 +53,8 @@ class StaticDecoder:
                  repetition_penalty: float = 1.0, draft_vocab: torch.Tensor | None = None,
                  dtype: torch.dtype | None = None, cuda_graph: bool | None = None, max_len: int | None = None):
         self.m, self.N, self.pen = model, max_new, repetition_penalty
+        # shortcut: no value_residual here yet (DEV round 18 trains it AR-only, without a bench); add it if it wins
+        assert all(b.attn.v_lambda is None for b in model.layers), "StaticDecoder: model.value_residual is not supported yet"
         dev = self.dev = model.lm_head.weight.device
         self.graph = dev.type == "cuda" if cuda_graph is None else cuda_graph
         assert not self.graph or dev.type == "cuda", "CUDA graphs need the model on CUDA"

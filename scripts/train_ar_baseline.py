@@ -434,6 +434,9 @@ def main():
         print(f"[time] step {first} (compile + warmup) {marks[first] - t_start:.1f}s | steady {steady / (N - W):.3f} "
               f"s/step over steps {W + 1}..{N} | {tok_step * (N - W) / steady:,.0f} tok/s")
     print(f"[time] training wall-clock (eval excluded) {train_time:.1f}s for steps {first}..{N}")
+    lam = [(l, b.attn.v_lambda.tolist()) for l, b in enumerate(model.layers) if b.attn.v_lambda is not None]
+    if lam:  # how much each block leans on block 0's values
+        print("[value residual] v_lambda (own v / v1) per block: " + " | ".join(f"{l} {a:.3f}/{b:.3f}" for l, (a, b) in lam))
     if scaler.is_enabled():
         print(f"[amp] fp16 GradScaler: {skipped} of {N - step0} steps skipped (inf/NaN gradients), "
               f"final scale {scaler.get_scale():.0f}")
