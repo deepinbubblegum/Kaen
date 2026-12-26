@@ -14,6 +14,9 @@ model:
   n_layers: 6
   n_heads: 6
   n_kv_heads: 2
+  qk_norm: false
+  value_residual: false         # ResFormer (DEV round 20 turns it on per run; v2-B's default since rounds 18-19)
+  scaled_residual_init: false
   max_seq_len: 1024
   tie_weights: true
   mtp_depth: 2                  # MTP heads for t+2, t+3
@@ -21,6 +24,7 @@ model:
   ce_chunk: 2048                # custom_chunked chunk / eval chunk (0 = plain CE)
   ce_backend: auto              # auto = liger if liger-kernel is installed (Linux + CUDA), else custom_chunked
   mtp_ce_frac: 0.5              # training: CE on a random fraction of each MTP head's positions (main: always all)
+  mtp_vocab: 0                  # > 0: MTP head CE over the top-K train.bin tokens only; 0 = full vocabulary
 
 data:
   train_bin: data/train.bin
@@ -45,10 +49,16 @@ train:
   compile: false                # untested on T4; off (22M gains don't pay the per-session compile time)
   compile_mode: default         # or reduce-overhead (CUDA graphs)
   fused_adamw: true             # used only when every param is a CUDA float tensor
+  optimizer: adamw              # adamw | muon (DEV round 20: muon, as v2-B's default)
+  muon_lr: null                 # null = lr
+  muon_ns_dtype: null           # null = bf16 where native, else fp32 | fp16 (T4)
   mtp_start_frac: 0.0           # AR-then-MTP: AR-only for the first fraction of steps (0.7 lost to D=2 f0.5)
+  init_from: ""                 # a checkpoint whose weights start this run (an AR one: MTP modules start fresh)
+  freeze_trunk: false           # with init_from: train only the MTP modules
   log_every: 50
   eval_every: 1500              # full val (1,457 rows; sharded over the GPUs under DDP): 1500, 3000, 4500
   eval_steps: [3600]            # + the end of the constant-lr phase (WSD decays over steps 3601..4500)
   save_steps: []                # extra weights-only ckpt_{step}.pt (also evaluated there; no resume)
   save_every: 500               # rolling out_dir/ckpt.pt (one file, ~310 MB at 22M with AdamW state) for --resume
+  eval_vocab: 0                 # MTP runs: also val/mtp{k}_sl_* over the top-K train tokens (mtp_vocab wins)
   out_dir: /kaggle/working/checkpoints/mtp_mini_kaggle_t4x2

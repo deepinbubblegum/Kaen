@@ -1,6 +1,7 @@
 """model.value_residual (ResFormer): trunk blocks 1.. mix block 0's values of the same tokens in, at H_kv heads and
 before the GQA repeat and the KV cache, with a learned v_lambda per block on AdamW without weight decay."""
 import copy
+import json
 import os
 import sys
 
@@ -183,6 +184,46 @@ def test_static_decoder_with_value_residual_is_lossless(dev, draft_k, trained_vr
     assert not draft_k or (max(accepted) == draft_k and min(accepted) == 0)
 
 
+@pytest.mark.parametrize("dev", ["cpu", pytest.param("cuda", marks=needs_cuda)])
+def test_static_decoder_with_value_residual_on_v1s_shape(dev):
+    """v1's shape, as DEV round 20 decodes it: AR only (mtp_depth 0), no qk_norm, 6 query heads over 2 KV heads
+    (G = 3), lambdas away from 0.5 / 0.5: fp32 StaticDecoder = ar_greedy, trunk cache = eager, for 1-30 token prompts."""
+    torch.manual_seed(0)
+    model = MTPLM(V, 48, 3, 6, 2, max_seq_len=256, value_residual=True).to(dev).eval()
+    with torch.no_grad():
+        model.tok_emb.weight.mul_(8)  # random init is too flat: no near-tie argmax
+        for l, b in enumerate(model.layers[1:], 1):
+            b.attn.v_lambda.copy_(torch.tensor([0.3 * l, 3.2 / l]))
+    dec = StaticDecoder(model, N, repetition_penalty=1.3, max_len=30 + N + 1)
+    assert not model.mtp and model.layers[0].attn.q_norm is None and len(dec.lam1) == 2
+    for n in (1, 5, 30):
+        p = torch.randint(1, V, (1, n), generator=torch.Generator().manual_seed(n)).to(dev)
+        assert torch.equal(dec(p), ar_greedy(model, p, N, repetition_penalty=1.3)), n
+        assert_trunk_cache_is_real(dec, model, p)
+
+
+def test_bench_decodes_an_ar_only_value_residual_checkpoint(tmp_path, monkeypatch):
+    """DEV round 20's same-GPU A/B benches AR checkpoints (v1 and v2-B, value_residual, mtp_depth 0) with the
+    notebook's --draft-k 1 2 3 --draft-vocab 8192: AR rows only, every prompt decoded (static engine: no CUDA here)."""
+    from bench_mtp_decode import main
+    torch.manual_seed(0)
+    mc = dict(vocab_size=32768, d_model=48, n_layers=3, n_heads=6, n_kv_heads=2, max_seq_len=1024, value_residual=True)
+    torch.save({"model": MTPLM(**mc).state_dict(), "config": {"model": mc}, "step": 1}, tmp_path / "ckpt.pt")
+    ids = torch.randint(0, 32768, (5000,), generator=torch.Generator().manual_seed(0)).to(torch.int16).numpy()
+    for f in ("val.bin", "train.bin"):
+        ids.tofile(tmp_path / f)
+    root = os.path.join(os.path.dirname(__file__), "..")
+    monkeypatch.setattr(sys, "argv", ["bench", "--ckpt", str(tmp_path / "ckpt.pt"), "--cpu", "--engine", "static",
+                                      "--draft-k", "1", "2", "3", "--draft-vocab", "8192", "--real", "2", "--repeats", "1",
+                                      "--max-new", "8", "--tokenizer", os.path.join(root, "tokenizer"), "--val-bin",
+                                      str(tmp_path / "val.bin"), "--train-bin", str(tmp_path / "train.bin"),
+                                      "--json", str(tmp_path / "b.json")])
+    main()
+    rows = json.load(open(tmp_path / "b.json"))["rows"]
+    assert {r["decoder"] for r in rows} == {"static AR"} and all(r["same"] == r["n"] for r in rows), rows
+    assert [r["n"] for r in rows if r["set"] == "real:all"] == [2], rows
+
+
 def test_static_decoder_lambda_1_0_is_the_plain_decoder(trained_vr):
     """v_lambda = [1, 0]: the decoder's value residual path (l0 folded into the qkv copy, + 0 * v1) is the plain
     model's decoder bit for bit, AR and speculative, caches included."""
@@ -237,6 +278,26 @@ def test_v2b_config_defaults_to_value_residual():
     off = MTPLM(**cfg("mtp_v2b_kaggle_t4x2.yaml", "model.value_residual=false")["model"])
     assert not any("v_lambda" in n for n, _ in off.named_parameters())
     assert cfg("mtp_mini_fast.yaml")["model"]["value_residual"] is False
+
+
+def test_v1_config_takes_round_20s_sets():
+    """configs/mtp_mini_kaggle_t4x2.yaml (v1, d384 x 6) holds every key DEV round 20 sets (load_config refuses a key
+    the file lacks): AR on Muon with fp16 NS + value_residual (v_lambda on blocks 1..5). Without them it is the old
+    v1: 22.03M params, no qk_norm, no v_lambda, AdamW only."""
+    path = os.path.join(os.path.dirname(__file__), "..", "configs", "mtp_mini_kaggle_t4x2.yaml")
+    old = load_config(path, ["model.mtp_depth=0"])
+    m = MTPLM(**old["model"])
+    assert sum(p.numel() for p in m.parameters()) == 22_025_088 and m.layers[0].attn.q_norm is None
+    assert not any("v_lambda" in n for n, _ in m.named_parameters())
+    assert [type(o).__name__ for o in make_optimizer(m, {**old["train"], "fused_adamw": False})] == ["AdamW"]
+    new = load_config(path, ["model.mtp_depth=0", "train.seed=1338", "train.optimizer=muon", "train.muon_ns_dtype=fp16",
+                             "model.value_residual=true", "train.eval_every=500", "train.max_steps=6000",
+                             "train.warmup_steps=100", "train.schedule=wsd", "train.decay_frac=0.2", "train.eval_steps=[]",
+                             "train.save_every=0", "train.eval_vocab=8192"])  # + the notebook's DEVSET
+    m = MTPLM(**new["model"])
+    assert [n for n, _ in m.named_parameters() if "v_lambda" in n] == [f"layers.{l}.attn.v_lambda" for l in range(1, 6)]
+    opts = make_optimizer(m, {**new["train"], "fused_adamw": False})
+    assert [type(o).__name__ for o in opts] == ["AdamW", "Muon"] and opts[1].ns_dtype == torch.float16
 
 
 @pytest.mark.slow  # trains in subprocesses (~30 s): pytest -m slow, or the Kaggle CPU notebook
