@@ -1,19 +1,21 @@
 """model.value_residual (ResFormer): trunk blocks 1.. mix block 0's values of the same tokens in, at H_kv heads and
 before the GQA repeat and the KV cache, with a learned v_lambda per block on AdamW without weight decay."""
+import copy
 import os
 import sys
 
 import pytest
 import torch
 
-from kaen.models.mtp import ar_greedy
+from kaen.models.mtp import MTPLM, ar_greedy
 from kaen.models.mtp_graph import StaticDecoder
 from kaen.utils.kv_cache import KVCache
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
-from test_mtp import V, _train, needs_cuda, tiny  # noqa: E402
+from test_mtp import V, _train, needs_cuda, periodic_model, tiny  # noqa: E402
 from train_ar_baseline import make_optimizer  # noqa: E402
 
+N = 60
 TC = {"weight_decay": 0.1, "lr": 1e-2, "betas": [0.9, 0.95], "fused_adamw": False, "muon_ns_dtype": "fp32"}
 
 
@@ -136,9 +138,91 @@ def test_fp16_autocast_keeps_the_mixed_values_in_fp16():
     assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
 
 
-def test_static_decoder_refuses_value_residual():
-    with pytest.raises(AssertionError, match="value_residual is not supported"):
-        StaticDecoder(vr().eval(), 4, cuda_graph=False)
+@pytest.fixture(scope="module")
+def trained_vr():
+    """The periodic model (drafts mostly accepted) with value_residual: its trained lambdas mix v1 in."""
+    model = periodic_model(3, qk_norm=True, value_residual=True)
+    assert all(b.attn.v_lambda[1] > 0.2 for b in model.layers[1:])
+    return model
+
+
+def assert_trunk_cache_is_real(dec: StaticDecoder, model, prompt: torch.Tensor) -> None:
+    """Every trunk block's static keys / mixed values at the real positions 0 .. n = the eager trunk's KV cache
+    over the real sequence: a v1 read from a buffer a later block (or step) had overwritten would show here."""
+    n = int(dec.n)
+    seq = (dec.toks[: n + 1] if dec.spec else torch.cat([prompt[0], dec.out[: int(dec.o)]]))[None]  # AR: out[o] pending
+    assert seq.shape[1] == n + 1
+    cache = KVCache(len(model.layers))
+    with torch.no_grad():
+        model.trunk(seq, 0, cache)
+    for l in range(len(model.layers)):
+        for i in (0, 1):
+            torch.testing.assert_close(dec.kv[l][i][:, :, : n + 1], cache.get(l)[i], atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("dev", ["cpu", pytest.param("cuda", marks=needs_cuda)])
+@pytest.mark.parametrize("draft_k", [0, 1, 2, 3])  # 0: AR (prefill, then T = 1); k: verify forwards of T = k + 1
+def test_static_decoder_with_value_residual_is_lossless(dev, draft_k, trained_vr):
+    """fp32 StaticDecoder (CUDA graphs on CUDA) on a value_residual model: prompts of 1 to 30 tokens through one
+    decoder give ar_greedy's tokens, drafts accepted (the pattern prompt) and rejected (the random ones), and the
+    trunk's cache holds the eager keys / mixed values at every real position; l1 in the compute dtype."""
+    model = copy.deepcopy(trained_vr).to(dev)
+    prompts = [trained_vr.pattern[torch.arange(12) % 7][None]] + [
+        torch.randint(1, V, (1, n), generator=torch.Generator().manual_seed(n)) for n in (1, 5, 30)]
+    dec = StaticDecoder(model, N, speculative=draft_k > 0, draft_k=draft_k or None, repetition_penalty=1.3,
+                        max_len=30 + N + 2 * draft_k + 1)
+    assert len(dec.lam1) == len(model.layers) - 1 and all(l.dtype == torch.float32 for l in dec.lam1.values())
+    accepted = []
+    for p in prompts:
+        p = p.to(dev)
+        r = dec(p)
+        out, st = r if draft_k else (r, {"accepted": []})
+        assert torch.equal(out, ar_greedy(model, p, N, repetition_penalty=1.3)), (draft_k, p.shape)
+        assert_trunk_cache_is_real(dec, model, p)
+        accepted += st["accepted"]
+    assert not draft_k or (max(accepted) == draft_k and min(accepted) == 0)
+
+
+def test_static_decoder_lambda_1_0_is_the_plain_decoder(trained_vr):
+    """v_lambda = [1, 0]: the decoder's value residual path (l0 folded into the qkv copy, + 0 * v1) is the plain
+    model's decoder bit for bit, AR and speculative, caches included."""
+    on = copy.deepcopy(trained_vr)
+    off = tiny(3, qk_norm=True)
+    off.load_state_dict({k: v for k, v in on.state_dict().items() if "v_lambda" not in k})
+    with torch.no_grad():
+        for b in on.layers[1:]:
+            b.attn.v_lambda.copy_(torch.tensor([1.0, 0.0]))
+    p = trained_vr.pattern[torch.arange(9) % 7][None]
+    for spec in (False, True):
+        d_on, d_off = (StaticDecoder(m, N, speculative=spec, repetition_penalty=1.3, cuda_graph=False) for m in (on, off))
+        a, b = d_on(p), d_off(p)
+        assert torch.equal(a if not spec else a[0], b if not spec else b[0])
+        assert all(torch.equal(x, y) for c, e in zip(d_on.kv, d_off.kv) for x, y in zip(c, e))
+
+
+@needs_cuda
+def test_fp16_static_decoder_with_large_lambdas_drifts_no_more_than_autocast():
+    """fp16 StaticDecoder with v_lambda's v1 weight at 3.2 (round 18's block 15) on every block: l1 and the cache in
+    fp16, no inf, and the trunk's logits as close to fp32 as autocast's (l0 folded into the 16-bit qkv weights)."""
+    torch.manual_seed(0)
+    m = MTPLM(512, 128, 4, 4, 2, max_seq_len=256, mtp_depth=1, qk_norm=True, value_residual=True).cuda().eval()
+    with torch.no_grad():
+        m.tok_emb.weight.mul_(8)  # random init is too flat: give the logits a real spread
+        for b in m.layers[1:]:
+            b.attn.v_lambda.copy_(torch.tensor([0.73, 3.21]))
+    ids = torch.randint(1, 512, (100,), generator=torch.Generator().manual_seed(0)).cuda()
+    with torch.no_grad():
+        ref = m.lm_head(m.norm(m.trunk(ids[None])))
+        with torch.autocast("cuda", dtype=torch.float16):
+            ac = (m.lm_head(m.norm(m.trunk(ids[None]))).float() - ref).abs()
+        d = StaticDecoder(m, 8, dtype=torch.float16, cuda_graph=False, max_len=120)
+        dec = (d._main_logits(d._trunk(ids, torch.arange(100, device="cuda"))).float() - ref).abs()
+    assert all(l.dtype == torch.float16 for l in d.lam1.values()) and all(c.dtype == torch.float16 for kv in d.kv for c in kv)
+    assert all(torch.isfinite(c[:, :, :100]).all() for kv in d.kv for c in kv)
+    assert dec.max() <= 1.25 * ac.max() and dec.mean() <= 1.05 * ac.mean(), (dec.max(), ac.max(), dec.mean(), ac.mean())
+    out, _ = StaticDecoder(m, 20, speculative=True, dtype=torch.float16, max_len=120)(ids[None, :30])  # graphs, T = 2
+    with torch.autocast("cuda", dtype=torch.float16):
+        assert (out == ar_greedy(m, ids[None, :30], 20)).float().mean() > 0.9  # fp16 rounding may flip a near tie
 
 
 @pytest.mark.slow  # trains in a subprocess (~15 s): pytest -m slow, or the Kaggle CPU notebook

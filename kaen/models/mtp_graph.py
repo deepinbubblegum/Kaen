@@ -18,6 +18,10 @@ Static shapes:
   memory, the out projection's input as it is: no layout copy on either side, at any T. The trunk blocks and the
   MTP modules' windows share _block, so both attend this way.
 - SwiGLU's gate and up projections run as one matmul (their weights stacked once).
+- value_residual (trunk blocks 1..): v = l0 v + l1 v1 at the H_kv heads, before the cache, as in the eager blocks.
+  l0 is folded into the v rows of the block's qkv copy (in fp32, before the cast); l1 v1 is one addcmul, with l1 in
+  the compute dtype. v1 = block 0's values at the forward's positions, read back once per forward from block 0's
+  static cache (a buffer only block 0 writes) into a tensor of its own.
 - Speculative step: MTP module k recomputes a fixed window of the last D + k positions every step (D = draft
   depth). That covers every position whose inputs changed since its last step (at most D + 1 new tokens, plus
   the k - 1 positions that read drafts), so no data-dependent lengths are left. The verify forward checks D + 1 tokens.
@@ -53,8 +57,6 @@ class StaticDecoder:
                  repetition_penalty: float = 1.0, draft_vocab: torch.Tensor | None = None,
                  dtype: torch.dtype | None = None, cuda_graph: bool | None = None, max_len: int | None = None):
         self.m, self.N, self.pen = model, max_new, repetition_penalty
-        # shortcut: no value_residual here yet (DEV round 18 trains it AR-only, without a bench); add it if it wins
-        assert all(b.attn.v_lambda is None for b in model.layers), "StaticDecoder: model.value_residual is not supported yet"
         dev = self.dev = model.lm_head.weight.device
         self.graph = dev.type == "cuda" if cuda_graph is None else cuda_graph
         assert not self.graph or dev.type == "cuda", "CUDA graphs need the model on CUDA"
@@ -78,9 +80,13 @@ class StaticDecoder:
         self.sin = torch.cat([-rope.sin[:, :half], rope.sin[:, half:]], -1).to(rdt)  # rotate_half's sign, for roll
         H, Hkv, Dh = a0.n_heads, a0.n_kv_heads, a0.head_dim
         heads = torch.cat([torch.arange(H).view(Hkv, self.G).t().reshape(-1), torch.arange(H, H + 2 * Hkv)]).to(dev)
-        self.qk_w, self.gate_up = {}, {}
+        self.qk_w, self.gate_up, self.lam1 = {}, {}, {}
         for b in blocks:  # query heads in (g, j) order: see the module docstring
             a, w, wo = b.attn, self.lin_w[b.attn.qkv], self.lin_w[b.attn.out]
+            if a.v_lambda is not None:  # value residual: l0 into the v rows, l1 for _block's addcmul
+                lam = a.v_lambda.detach()
+                w = torch.cat([a.qkv.weight[: (H + Hkv) * Dh], lam[0] * a.qkv.weight[(H + Hkv) * Dh :]]).detach().to(cd)
+                self.lam1[a] = lam[1].to(cd)
             self.lin_w[a.qkv] = w.view(H + 2 * Hkv, Dh, -1)[heads].reshape(w.shape)
             self.lin_w[a.out] = wo.view(-1, H, Dh)[:, heads[:H]].reshape(wo.shape)
             self.gate_up[b] = torch.cat([self.lin_w.pop(b.mlp.w_gate), self.lin_w.pop(b.mlp.w_up)])
@@ -166,15 +172,17 @@ class StaticDecoder:
         [B, T*G, H_kv, Dh]); a copy from anything that lays it out as its shape."""
         return y.transpose(1, 2).reshape(y.shape[0], T, -1)
 
-    def _block(self, blk, x: torch.Tensor, pos: torch.Tensor, kv, ctx) -> torch.Tensor:
-        """TransformerBlock at absolute positions pos [T] over the static cache kv; ctx = _ctx(pos)."""
+    def _block(self, blk, x: torch.Tensor, pos: torch.Tensor, kv, ctx, v1=None) -> torch.Tensor:
+        """TransformerBlock at absolute positions pos [T] over the static cache kv; ctx = _ctx(pos); v1: block 0's
+        values there [1, H_kv, T, Dh] (value_residual blocks)."""
         a, (cos, sin, bias) = blk.attn, ctx
         B, T, C = x.shape
         H, Hkv, Dh = a.n_heads, a.n_kv_heads, a.head_dim
         qkv = self._lin(a.qkv, blk.norm1(x)).view(B, T, H + 2 * Hkv, Dh)
         r = self._rope(self._qk_norm(a, qkv) if a.q_norm is not None else qkv, cos, sin)  # v's heads: unused
         kv[0].index_copy_(2, pos, r[:, :, H : H + Hkv].transpose(1, 2).to(self.cd))
-        kv[1].index_copy_(2, pos, qkv[:, :, H + Hkv :].transpose(1, 2))
+        v = qkv[:, :, H + Hkv :].transpose(1, 2)
+        kv[1].index_copy_(2, pos, torch.addcmul(v, self.lam1[a], v1) if a in self.lam1 else v)  # l0 v: in the qkv copy
         y = self._attend(self._fold_q(r[:, :, :H]), kv, bias)
         x = x + self._lin(a.out, self._unfold_y(y, T))
         gu = F.linear(blk.norm2(x).to(self.cd), self.gate_up[blk])  # [.., gate | up]
@@ -182,9 +190,11 @@ class StaticDecoder:
         return x + self._lin(blk.mlp.w_down, F.silu(gu[..., :hid]) * gu[..., hid:])
 
     def _trunk(self, ids: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
-        x, ctx = self.m.tok_emb(ids)[None], self._ctx(pos)
-        for blk, kv in zip(self.m.layers, self.kv):
-            x = self._block(blk, x, pos, kv, ctx)
+        x, ctx, v1 = self.m.tok_emb(ids)[None], self._ctx(pos), None
+        for l, (blk, kv) in enumerate(zip(self.m.layers, self.kv)):
+            x = self._block(blk, x, pos, kv, ctx, v1)
+            if l == 0 and self.lam1:  # value residual: block 0's values, a copy of its own (no buffer a later block writes)
+                v1 = kv[1].index_select(2, pos)
         return x
 
     def _main_logits(self, h: torch.Tensor) -> torch.Tensor:
