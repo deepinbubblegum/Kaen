@@ -1,0 +1,107 @@
+"""scripts/sample.py (KV-cached sampling on the CPU) and scripts/inspect_tokenizer.py (the current tokenizer's cuts)."""
+import json
+import os
+import sys
+
+import numpy as np
+import pytest
+import torch
+from tokenizers import Tokenizer
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import inspect_tokenizer as it  # noqa: E402
+import sample  # noqa: E402
+from test_mtp import V  # noqa: E402
+
+from kaen.models.mtp import MTPLM  # noqa: E402
+
+TOKJSON = os.path.join(ROOT, "tokenizer", "tokenizer.json")
+
+
+def fake_data_v2(path) -> tuple[dict, dict]:
+    """A kaen-data-v2 directory with a val_v2.bin of two sources (each one document + <|eos|>) and its manifest."""
+    tok = Tokenizer.from_file(TOKJSON)
+    texts, eos = {"thai": "ช้างเอเชียเป็นสัตว์ใหญ่", "python": "def f(x):\n    return x\n"}, tok.token_to_id("<|eos|>")
+    seg = {k: tok.encode(t).ids + [eos] for k, t in texts.items()}
+    os.makedirs(path, exist_ok=True)
+    np.array(sum(seg.values(), []), dtype=np.uint16).tofile(os.path.join(path, "val_v2.bin"))
+    with open(os.path.join(path, "manifest.json"), "w") as f:
+        json.dump({"train_order": list(seg), "sources": {k: {"val_tokens": len(v)} for k, v in seg.items()}}, f)
+    return texts, seg
+
+
+def tiny_ckpt(path, seq_len: int = 48) -> None:
+    """A random 32768-token model (the tokenizer's ids) saved as a trainer checkpoint."""
+    torch.manual_seed(0)
+    cfg = {"vocab_size": 32768, "d_model": 16, "n_layers": 2, "n_heads": 2, "n_kv_heads": 1, "max_seq_len": 64}
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    torch.save({"model": MTPLM(**cfg).state_dict(), "step": 7, "config": {"model": cfg, "train": {"seq_len": seq_len}}},
+               path)
+
+
+def test_greedy_with_the_kv_cache_is_the_argmax_of_a_full_forward():
+    torch.manual_seed(0)
+    model = MTPLM(V, 32, 3, 4, 2, max_seq_len=64, value_residual=True).eval()
+    ids, got = [5, 17, 3, 9], sample.generate(model, [5, 17, 3, 9], 20, eos=-1, temperature=0)
+    ref = list(ids)
+    with torch.no_grad():
+        for _ in range(20):
+            ref.append(int(model.lm_head(model.norm(model.trunk(torch.tensor([ref]))))[0, -1].argmax()))
+    assert got == ref[len(ids):]
+    assert sample.generate(model, ids, 20, eos=got[0], temperature=0) == []  # <|eos|> ends the sample, unwritten
+    a, b = (sample.generate(model, ids, 20, eos=-1, seed=7) for _ in range(2))
+    assert a == b and len(a) == 20  # a seed is one sample
+
+
+def test_pick_keeps_the_top_k_and_the_top_p_mass():
+    logits, gen = torch.tensor([0.4, 0.3, 0.2, 0.1]).log(), torch.Generator().manual_seed(0)
+    plain = {"temperature": 1.0, "top_k": 0, "top_p": 1.0}
+    draw = lambda **kw: {sample.pick(logits, gen=gen, **{**plain, **kw})  # noqa: E731
+                         for _ in range(300)}
+    assert draw() == {0, 1, 2, 3} and draw(top_k=2) == {0, 1} and draw(top_p=0.5) == {0, 1}
+    assert draw(top_p=0.4) == draw(top_p=0.0) == draw(top_k=1) == draw(temperature=0) == {0}  # the top token stays
+
+
+def test_main_samples_the_standard_prompts_within_the_context(tmp_path, capsys):
+    tiny_ckpt(tmp_path / "ckpt.pt")
+    got = sample.main([str(tmp_path / "ckpt.pt"), "--kinds", "thai,python", "--n", "2", "--max-new-tokens", "100",
+                       "--json", str(tmp_path / "s.json")])
+    tok = Tokenizer.from_file(TOKJSON)
+    assert [s["kind"] for s in got] == ["thai"] * 4 + ["python"] * 4
+    assert [s["seed"] for s in got] == list(range(1338, 1346))
+    for s in got:  # <|eos|> + prompt + sample fill the 48 positions it was trained on
+        room = 48 - 1 - len(tok.encode(s["prompt"]).ids)
+        assert s["tokens"] == room and s["stop"] == f"{room} tokens (context full)", s
+    assert json.load(open(tmp_path / "s.json", encoding="utf-8"))["samples"] == got
+    out = capsys.readouterr().out
+    assert "(step 7) | T 0.8 top_k 50 top_p 0.95 | max 100 new tokens | context 48 | seed 1338 | cpu" in out
+    assert sample.PROMPTS["thai"][0] + "\u2016" in out
+    one = sample.main([str(tmp_path / "ckpt.pt"), "--prompt", "x = 1", "--temperature", "0", "--max-new-tokens", "5"])
+    assert [(s["kind"], s["tokens"], s["stop"]) for s in one] == [("prompt", 5, "5 tokens")]
+    with pytest.raises(AssertionError, match="--kinds"):
+        sample.main([str(tmp_path / "ckpt.pt"), "--kinds", "thai,french"])
+
+
+def test_inspect_tokenizer_bytes_cuts_and_sources(tmp_path):
+    tok, dec = Tokenizer.from_file(TOKJSON), it.byte_decoder()
+    assert sorted(dec.values()) == list(range(256))
+    vocab = json.load(open(TOKJSON, encoding="utf-8"))["model"]["vocab"]
+    for s, i in [(s, i) for s, i in vocab.items() if i >= 10][::97]:  # the byte map agrees with the tokenizer's decoder
+        b = bytes(dec[ch] for ch in s)
+        assert tok.decode([i]) == b.decode("utf-8", "replace"), (s, i)
+    c = it.cut_stats(["อย่".encode(), "าล".encode(), "ืม".encode(), "เ".encode(), "ก".encode(), b"\xe0\xb8", b"\x82"])
+    assert (c["thai cuts"], c["mark cut off"], c["leading vowel cut off"], c["inside a character"]) == (5, 1, 1, 1)
+    assert [it.kind(x.encode()) for x in (" เป็น", "    ", " the", "7", "):")] + [it.kind(b"\xe0\xb8")] == [
+        "thai", "whitespace", "latin", "digits", "symbols", "UTF-8 piece"]
+
+    texts, seg = fake_data_v2(tmp_path)
+    out = it.main(["--sources", str(tmp_path), "--json", str(tmp_path / "t.json")])
+    assert sum(out["vocab_kinds"].values()) == 32768 - 10 and out["multi_digit"] >= 1  # ๒๕: Thai digits merge
+    assert list(out["texts"]) == [*it.SAMPLES, "val_v2 thai", "val_v2 python"]
+    for k, t in texts.items():  # each source's own tokens, its <|eos|> left out
+        r = out["texts"][f"val_v2 {k}"]
+        assert r["tokens"] == len(seg[k]) - 1 and r["bytes_per_token"] == len(t.encode()) / r["tokens"], r
+    assert out["texts"]["python"]["kinds"]["whitespace"] >= 5 and 4 in out["space_runs"] and 8 in out["space_runs"]
+    assert json.load(open(tmp_path / "t.json", encoding="utf-8")) == json.loads(json.dumps(out))
+
