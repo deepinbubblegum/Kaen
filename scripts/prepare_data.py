@@ -7,7 +7,8 @@ Usage:
     python scripts/prepare_data.py --out data/raw                       # ~60 MB per source (180 MB total)
     python scripts/prepare_data.py --out data/raw --thai-mb 100 --english-mb 50 --python-mb 50
     # kaen-data-v2 (notebooks/kaen_data_v2_kaggle.ipynb): bigger budgets, v1's val documents kept out of train
-    python scripts/prepare_data.py --out raw --thai-mb 3000 --english-mb 1000 --python-mb 3000 --force-val-bin v1/val.bin
+    python scripts/prepare_data.py --out raw --thai-mb 3000 --english-mb 1000 --python-mb 3000 --thai-web-mb 1200 \
+        --force-val-bin v1/val.bin
 """
 from __future__ import annotations
 
@@ -25,7 +26,10 @@ SOURCES = {
     "thai": ("wikimedia/wikipedia", "20231101.th", "text"),
     "english": ("HuggingFaceFW/fineweb-edu", "sample-10BT", "text"),
     "python": ("codeparrot/codeparrot-clean-valid", None, "content"),
+    "thai_web": ("HuggingFaceFW/fineweb-2", "tha_Thai", "text"),  # CommonCrawl Thai (35.9M docs), from kaen-data-v2
 }
+# FineWeb-2 crawls th.wikipedia.org: source "thai" has those articles already, and v1's val holds some of them
+SKIP_URL = {"thai_web": "wikipedia.org"}
 DOC_SEP = "<|eos|>"
 
 
@@ -59,13 +63,16 @@ def write_source(name: str, budget_bytes: int, args, force_val: frozenset = froz
     ds = ds.shuffle(seed=args.seed, buffer_size=args.shuffle_buffer)
     rng = random.Random(f"{args.seed}-{name}")
     seen: set[bytes] = set()
-    stats = {"docs": 0, "short": 0, "long": 0, "dup": 0, "force_seen": 0, "forced": 0}
+    stats = {"docs": 0, "skip_url": 0, "short": 0, "long": 0, "dup": 0, "force_seen": 0, "forced": 0}
     written = 0
     t0 = time.time()
     paths = {split: os.path.join(args.out, f"{split}_{name}.txt") for split in ("train", "val")}
     with open(paths["train"], "w", encoding="utf-8", newline="") as ftrain, \
             open(paths["val"], "w", encoding="utf-8", newline="") as fval:
         for ex in ds:
+            if name in SKIP_URL and SKIP_URL[name] in (ex.get("url") or ""):
+                stats["skip_url"] += 1
+                continue
             text = clean(ex[field] or "")
             if len(text) < args.min_chars:
                 stats["short"] += 1
@@ -104,6 +111,7 @@ def main(argv: list[str] | None = None) -> dict:
     ap.add_argument("--thai-mb", type=float, default=60)
     ap.add_argument("--english-mb", type=float, default=60)
     ap.add_argument("--python-mb", type=float, default=60)
+    ap.add_argument("--thai-web-mb", type=float, default=0)
     ap.add_argument("--val-frac", type=float, default=0.01, help="fraction of documents sent to val")
     ap.add_argument("--min-chars", type=int, default=200)
     ap.add_argument("--max-doc-chars", type=int, default=100_000)
@@ -117,7 +125,7 @@ def main(argv: list[str] | None = None) -> dict:
     force_val = bin_doc_digests(args.force_val_bin, args.tokenizer) if args.force_val_bin else frozenset()
     if args.force_val_bin:
         print(f"{len(force_val):,} documents of {args.force_val_bin} may only go to val")
-    budgets = {"thai": args.thai_mb, "english": args.english_mb, "python": args.python_mb}
+    budgets = {"thai": args.thai_mb, "english": args.english_mb, "python": args.python_mb, "thai_web": args.thai_web_mb}
     return {name: write_source(name, int(mb * 1e6), args, force_val) for name, mb in budgets.items() if mb > 0}
 
 

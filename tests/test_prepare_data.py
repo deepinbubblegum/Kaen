@@ -19,31 +19,36 @@ from tokenizers import Tokenizer  # noqa: E402
 
 TOKJSON = os.path.join(ROOT, "tokenizer", "tokenizer.json")
 BODY = {"thai": "ภาษาไทยเป็นภาษาราชการของประเทศไทย ", "english": "The quick brown fox jumps over the lazy dog. ",
-        "python": "def f(x):\n    return x + 1\n"}
+        "python": "def f(x):\n    return x + 1\n", "thai_web": "ข่าวสารและบทความจากเว็บไซต์ไทย "}
+WIKI = 30  # thai_web docs 0, 10, 20, ... come from th.wikipedia.org (SKIP_URL)
 
 
 class Stream:  # what load_dataset(..., streaming=True) gives prepare_data: .shuffle(), then rows
-    def __init__(self, docs, field):
-        self.docs, self.field = docs, field
+    def __init__(self, rows):
+        self.rows = rows
 
     def shuffle(self, seed, buffer_size):
         return self
 
     def __iter__(self):
-        return ({self.field: d} for d in self.docs)
+        return iter(self.rows)
 
 
 def fake_load(order):
     def load(repo, config, split, streaming):
         name = next(n for n, (r, c, _) in pdata.SOURCES.items() if (r, c) == (repo, config))
         docs = [f"{name} {i}: " + BODY[name] * 8 for i in range(300)]
-        return Stream(order(docs + [docs[3], "too short", "x" * 100_001]), pdata.SOURCES[name][2])
+        hosts = ["th.wikipedia.org" if i % 10 == 0 else "example.th" for i in range(300)] + ["example.th"] * 3
+        rows = [{pdata.SOURCES[name][2]: d, "url": f"https://{h}/{i}"}
+                for i, (d, h) in enumerate(zip(docs + [docs[3], "too short", "x" * 100_001], hosts))]
+        return Stream(order(rows))
     return load
 
 
 def build(monkeypatch, out, mb, order=lambda d: d, *extra, val_frac=0.1):
     monkeypatch.setattr(pdata, "load_dataset", fake_load(order))
-    return pdata.main(["--out", str(out), f"--val-frac={val_frac}", *(f"--{n}-mb={mb}" for n in pdata.SOURCES), *extra])
+    return pdata.main(["--out", str(out), f"--val-frac={val_frac}", *extra,
+                       *(f"--{n.replace('_', '-')}-mb={mb}" for n in pdata.SOURCES)])
 
 
 def docs_of(path):
@@ -83,7 +88,9 @@ def test_force_val_bin_keeps_v1_val_out_of_train(tmp_path, monkeypatch):
         moved = [d for d in train if pdata.digest(d) in v1_val]
         assert docs_of(tmp_path / "held" / f"train_{n}.txt") == [d for d in train if pdata.digest(d) not in v1_val]
         assert sorted(docs_of(tmp_path / "held" / f"val_{n}.txt")) == sorted(val + moved)
-        assert held[n]["forced"] == len(moved) and held[n]["docs"] == free[n]["docs"] == 300
+        assert held[n]["forced"] == len(moved) and held[n]["docs"] == free[n]["docs"] == 300 - WIKI * (n == "thai_web")
+        assert held[n]["skip_url"] == WIKI * (n == "thai_web")
+        assert not any(d.startswith(("thai_web 0:", "thai_web 10:")) for d in train + val)
     assert sum(s["forced"] for s in held.values()) > 0
 
 
@@ -97,7 +104,8 @@ def test_data_v2_notebook_on_a_fake_stream(tmp_path, monkeypatch):
     out, tmp = (tmp_path / d for d in ("out", "tmp"))
     out.mkdir()
     v1_sha = re.search(r'V1_VAL_SHA = "(\w+)"', setup).group(1)
-    for old, new in {'"/tmp/Kaen", "/kaggle/working", "/tmp/kaen_data"': f"{ROOT!r}, {out.as_posix()!r}, {tmp.as_posix()!r}",
+    paths = f"{ROOT!r}, {out.as_posix()!r}, {tmp.as_posix()!r}"
+    for old, new in {'"/tmp/Kaen", "/kaggle/working", "/tmp/kaen_data"': paths,
                      'subprocess.run(["git", "-C", REPO, "checkout", "-q", GIT_REF], check=True)\n': "",
                      '"/kaggle/input/**/val.bin"': repr((tmp_path / "input").as_posix() + "/**/val.bin"),
                      v1_sha: hashlib.sha256(val_bin.read_bytes()).hexdigest()}.items():
@@ -114,7 +122,8 @@ def test_data_v2_notebook_on_a_fake_stream(tmp_path, monkeypatch):
     exec(build_cell.replace(old, old + ' "--val-frac=0.1",'), ns)  # as the fake v1: a 1% split of ~250 docs is ~2
 
     m = json.load(open(out / "manifest.json"))
-    assert m["train_order"] == ["english", "python", "thai"] and not any(s["exhausted"] for s in m["sources"].values())
+    assert m["train_order"] == ["english", "python", "thai", "thai_web"]
+    assert not any(s["exhausted"] for s in m["sources"].values())
     assert m["stream_matches_v1"] and m["v1_val_seen"] == m["v1_val_docs"] == len(v1_val)
     assert (out / "val.bin").read_bytes() == val_bin.read_bytes()
     tok = Tokenizer.from_file(TOKJSON)
