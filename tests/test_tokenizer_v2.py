@@ -180,3 +180,39 @@ def test_bits_per_byte_from_a_checkpoint_and_from_logged_losses(tmp_path, monkey
     assert b["total"]["val/bpb"] == pytest.approx(
         sum(r["val/loss"] * r["targets"] for r in got.values()) / (sum(r["bytes"] for r in got.values()) * math.log(2)))
 
+
+@pytest.mark.slow  # Python processes that import torch / tokenizers, a newmm process pool: ~10-30 s
+def test_tokenizer_notebook_on_a_fake_kaen_data_v2(tmp_path):
+    """Every code cell of notebooks/kaen_tokenizer_kaggle.ipynb: this repo as the clone, a fake kaen-data-v2 and a
+    round-22-style results_DEV.json as the inputs; the scripts run for real (newmm included)."""
+    pytest.importorskip("pythainlp")
+    nb = json.load(open(os.path.join(ROOT, "notebooks", "kaen_tokenizer_kaggle.ipynb"), encoding="utf-8"))
+    settings, setup, *steps = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+    inp, out = tmp_path / "input", tmp_path / "out"
+    data = inp / "datasets" / "kaen-data-v2"
+    fake_v2(data, val_repeat=30)
+    rows = eval_full_val.source_rows(str(data / "val_v2.bin"), 257)
+    (inp / "r22").mkdir()
+    logged = {s: {"rows": len(r), "val/loss": 3.0, "val/acc": 0.4} for s, r in rows.items()}
+    json.dump({"commit": "2b3d9de", "sources": {"gpu1": logged}}, open(inp / "r22" / "results_DEV.json", "w"))
+    out.mkdir()
+    paths = f"{ROOT!r}, {out.as_posix()!r}, {inp.as_posix()!r}"
+    for old, new in {'"/tmp/Kaen", "/kaggle/working", "/kaggle/input"': paths,
+                     'subprocess.run(["git", "-C", REPO, "checkout", "-q", GIT_REF], check=True)\n': "",
+                     'subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pythainlp"], check=True)\n': ""
+                     }.items():
+        assert setup.count(old) == 1, old
+        setup = setup.replace(old, new)
+    ns = {}
+    for src in (settings, setup, *steps):
+        exec(src, ns)
+    assert os.path.normpath(ns["V2_DIR"]) == os.path.normpath(data)
+    bpb = json.load(open(out / "bpb_r22.json"))["gpu1"]
+    assert list(bpb["sources"]) == list(DOCS) and 0 < bpb["total"]["val/bpb"] < 3.0 / math.log(2)
+    cand = json.load(open(out / "tokenizers" / "candidates.json"))
+    assert list(cand["candidates"]) == ["B", "C1", "C2", "D1"] and cand["newmm"]["thai_mb"] > 0
+    for c in cand["candidates"]:
+        assert os.path.exists(out / "tokenizers" / c / "tokenizer.json")
+    cmp = json.load(open(out / "tokenizer_compare.json", encoding="utf-8"))
+    assert list(cmp["tokenizers"]) == ["A", "B", "C1", "C2", "D1"] and "val_v2 thai_web" in cmp["texts"]
+    assert all(cmp["tokenizers"][c]["texts"]["val_v2 thai"]["thai letter cuts"] > 0 for c in cmp["tokenizers"])
