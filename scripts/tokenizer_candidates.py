@@ -3,9 +3,12 @@
 The sample: whole documents of train.bin, each drawn with the same probability (seeded), so every source keeps its
 share of the bytes; decoded with the tokenizer train.bin was encoded with. Every candidate trains on exactly this
 text. D1 adds PyThaiNLP newmm word boundaries (pip install pythainlp) for training only: merges never cross a Thai
-word, and the saved tokenizer.json is the plain C1 pre-tokenizer (pure BPE when encoding, no segmenter).
+word, and the saved tokenizer.json is the plain C1 pre-tokenizer (pure BPE when encoding, no segmenter). D2 is D1's
+vocabulary as a Unigram model scored on the same word-separated text (train_tokenizer.unigram_from): Viterbi encoding,
+no segmenter either.
 
     python scripts/tokenizer_candidates.py --data /kaggle/input/kaen-data-v2 --out tokenizers --sample-mb 400
+    python scripts/tokenizer_candidates.py --data DIR --out r2 --candidates C1 D1 D2 --reuse r1   # copy C1, D1
 """
 from __future__ import annotations
 
@@ -13,6 +16,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import sys
 import time
 from multiprocessing import Pool
@@ -23,13 +27,14 @@ from tokenizers import Tokenizer
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from inspect_tokenizer import THAI_WORDS, newmm, token_lengths  # noqa: E402
-from train_tokenizer import WORD_SEP, sanity_check, train  # noqa: E402
+from train_tokenizer import WORD_SEP, sanity_check, train, unigram_from  # noqa: E402
 
 CANDIDATES = {
     "B": {"pattern": "v1"},                                           # v1's rules, retrained on the v2 mix
     "C1": {"pattern": "c1", "max_space_run": 16},                     # + Thai digits apart, whitespace <= 16
     "C2": {"pattern": "c2", "max_space_run": 16},                     # + " 1": a space joins the digit after it
     "D1": {"pattern": "c1", "max_space_run": 16, "words": "newmm"},   # C1 + no merge across a newmm Thai word
+    "D2": {"pattern": "c1", "max_space_run": 16, "words": "newmm", "unigram_of": "D1"},  # D1's vocab, Viterbi
 }
 
 
@@ -97,7 +102,12 @@ def main(argv=None) -> dict:
     ap.add_argument("--vocab-size", type=int, default=32768)
     ap.add_argument("--min-frequency", type=int, default=2)
     ap.add_argument("--workers", type=int, default=os.cpu_count(), help="newmm processes")
+    ap.add_argument("--reuse", help="a previous --out from the same sample: copy the candidates it has")
     args = ap.parse_args(argv)
+    for i, name in enumerate(args.candidates):
+        base = CANDIDATES[name].get("unigram_of")
+        if base and base not in args.candidates[:i]:
+            ap.error(f"{name} is built from {base}: list {base} before it")
 
     by_source = sample_docs(args.data, args.tokenizer, args.sample_mb, args.seed)
     docs, sha = [d for v in by_source.values() for d in v], hashlib.sha256()
@@ -109,21 +119,40 @@ def main(argv=None) -> dict:
     mb = sum(r["mb"] for r in out["sample"].values())
     print(f"sample text: {mb:,.1f} MB, sha256 {out['sha256'][:12]} | " + ", ".join(
         f"{s} {r['mb']:,.1f} MB ({r['mb'] / mb:.1%}, {r['docs']:,} docs)" for s, r in out["sample"].items()))
-    seps = None
+    if args.reuse:
+        with open(os.path.join(args.reuse, "candidates.json")) as f:
+            old = json.load(f)["sha256"]
+        if old != out["sha256"]:
+            raise SystemExit(f"--reuse {args.reuse} was trained on sample {old[:12]}, not this one")
+    seps, toks = None, {}
     for name in args.candidates:
-        spec = CANDIDATES[name]
+        spec, path = CANDIDATES[name], os.path.join(args.out, name, "tokenizer.json")
+        src = os.path.join(args.reuse or "", name, "tokenizer.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if args.reuse and os.path.exists(src):
+            shutil.copyfile(src, path)
+            toks[name], out["candidates"][name] = Tokenizer.from_file(path), {**spec, "path": path, "reused": src}
+            print(f"\n{name} {spec}: reused {src}")
+            out["candidates"][name]["chars_per_token"] = sanity_check(toks[name])
+            continue
         if spec.get("words") and seps is None:
             print(f"{WORD_SEP!r} already in the sample text: {sum(d.count(WORD_SEP) for d in docs):,} times")
             seps, out["newmm"] = word_separated(docs, workers=args.workers)
         t0 = time.perf_counter()
-        tok = train(seps if spec.get("words") else docs, args.vocab_size, args.min_frequency, spec["pattern"],
-                    spec.get("max_space_run"), WORD_SEP if spec.get("words") else None, show_progress=False)
-        path = os.path.join(args.out, name, "tokenizer.json")
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if spec.get("unigram_of"):
+            tok = unigram_from(toks[spec["unigram_of"]], seps, spec["pattern"], spec.get("max_space_run"), WORD_SEP)
+        else:
+            tok = train(seps if spec.get("words") else docs, args.vocab_size, args.min_frequency, spec["pattern"],
+                        spec.get("max_space_run"), WORD_SEP if spec.get("words") else None, show_progress=False)
         tok.save(path)
-        out["candidates"][name] = {**spec, "path": path, "train_s": time.perf_counter() - t0}
+        toks[name], out["candidates"][name] = tok, {**spec, "path": path, "train_s": time.perf_counter() - t0}
         print(f"\n{name} {spec}: {tok.get_vocab_size():,} tokens in {out['candidates'][name]['train_s']:.0f} s -> "
               f"{path}")
+        if spec.get("unigram_of"):
+            scores = [x for _, x in json.loads(tok.to_str())["model"]["vocab"]]
+            unused = out["candidates"][name]["unused_tokens"] = scores.count(min(scores))
+            print(f"  {unused:,} of {len(scores):,} tokens never come out of {spec['unigram_of']} on the sample "
+                  f"(special tokens included): lowest score")
         out["candidates"][name]["chars_per_token"] = sanity_check(tok)
     with open(os.path.join(args.out, "candidates.json"), "w") as f:
         json.dump(out, f, indent=1)

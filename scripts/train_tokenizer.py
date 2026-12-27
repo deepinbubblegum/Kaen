@@ -1,4 +1,5 @@
-"""Train Kaen's byte-level BPE tokenizer (Thai / English / Python) and optionally encode a corpus.
+"""Train Kaen's byte-level BPE tokenizer (Thai / English / Python) and optionally encode a corpus. unigram_from() turns
+a trained BPE into a Unigram model over the same vocabulary (Viterbi encoding).
 
 Usage:
     python scripts/train_tokenizer.py --files data/raw/*.txt --out tokenizer/
@@ -11,11 +12,13 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import os
 import unicodedata
 from array import array
 from typing import Iterable, Iterator
 
+import numpy as np
 from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 
 VOCAB_SIZE = 32768
@@ -100,6 +103,29 @@ def train(texts: Iterable[str], vocab_size: int = VOCAB_SIZE, min_frequency: int
         probe = f"ก{word_sep}ข"
         assert tok.decode(tok.encode(probe).ids) == probe, "word_sep still in the pre-tokenizer"
     return tok
+
+
+def unigram_from(bpe: Tokenizer, texts: list[str], pattern: str = PRETOKENIZE_PATTERN,
+                 max_space_run: int | None = None, word_sep: str | None = None) -> Tokenizer:
+    """bpe's vocabulary, ids unchanged, as a Unigram model: encoding picks the most likely segmentation of each
+    pre-token (Viterbi) instead of applying merges by rank, which can join the end of one word to the next. A token's
+    score is the log of its share of the tokens bpe makes of texts, split at word_sep as in training (+0.5 each, so
+    every token stays usable). Normalizer, pre-tokenizer, decoder and special tokens stay bpe's."""
+    counter = Tokenizer.from_str(bpe.to_str())
+    counter.pre_tokenizer = pre_tokenizer(pattern, max_space_run, word_sep)
+    n = np.zeros(bpe.get_vocab_size(), dtype=np.int64)
+    for i in range(0, len(texts), 4096):
+        encs = counter.encode_batch([strip_special(t) for t in texts[i : i + 4096]], add_special_tokens=False)
+        n += np.bincount(np.concatenate([np.array(e.ids, dtype=np.int64) for e in encs]), minlength=len(n))
+    raw = json.loads(bpe.to_str())
+    vocab = raw["model"]["vocab"]
+    pieces = sorted(vocab, key=vocab.get)
+    assert [vocab[p] for p in pieces] == list(range(len(n))), "BPE ids are not 0..V-1"
+    assert set(pre_tokenizers.ByteLevel.alphabet()) <= set(pieces), "a byte has no token: encoding could fail"
+    score = np.log((n + 0.5) / (n.sum() + 0.5 * len(n)))
+    raw["model"] = {"type": "Unigram", "unk_id": None, "byte_fallback": False,
+                    "vocab": [[p, float(x)] for p, x in zip(pieces, score)]}
+    return Tokenizer.from_str(json.dumps(raw))
 
 
 def strip_special(text: str) -> str:

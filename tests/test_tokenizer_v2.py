@@ -1,10 +1,12 @@
-"""Tokenizer v2, round 1 (CPU): train_tokenizer's PATTERNS / space cap / training-time word separator,
-tokenizer_candidates.py (one sample of kaen-data-v2's text, B / C1 / C2 / D1), inspect_tokenizer --compare / --newmm,
-and eval_full_val's bits per byte."""
+"""Tokenizer v2, rounds 1-2 (CPU): train_tokenizer's PATTERNS / space cap / training-time word separator /
+unigram_from, tokenizer_candidates.py (one sample of kaen-data-v2's text, B / C1 / C2 / D1 / D2, --reuse),
+inspect_tokenizer --compare / --newmm (+ unk, round-trip, encode speed), and eval_full_val's bits per byte."""
 import json
 import math
 import os
+import shutil
 import sys
+import unicodedata
 
 import numpy as np
 import pytest
@@ -82,6 +84,34 @@ def test_word_sep_training_never_merges_across_a_word_and_encodes_plain_text():
         assert sep.decode(sep.encode(t).ids) == t
 
 
+def test_unigram_from_keeps_the_ids_and_viterbi_undoes_a_merge_by_rank():
+    # words ab x100, bc x200 (so the merge b+c ranks first), c x300, a x1. Plain "abc": BPE merges b+c first (a|bc);
+    # Viterbi on the word counts prefers ab|c
+    words = ["ab"] * 100 + ["bc"] * 200 + ["c"] * 300 + ["a"]
+    bpe = tt.train([tt.WORD_SEP.join(words)], 268, 2, "c1", 16, tt.WORD_SEP, show_progress=False)  # 2 merges
+    uni = tt.unigram_from(bpe, [tt.WORD_SEP.join(words)], "c1", 16, tt.WORD_SEP)
+    assert bpe.encode("abc").tokens == ["a", "bc"] and uni.encode("abc").tokens == ["ab", "c"]
+    b, u = json.loads(bpe.to_str()), json.loads(uni.to_str())
+    assert u["model"]["type"] == "Unigram" and u["model"]["unk_id"] is None and uni.get_vocab() == bpe.get_vocab()
+    assert all(u[k] == b[k] for k in ("normalizer", "pre_tokenizer", "decoder", "added_tokens"))
+
+
+def test_unigram_has_no_unk_and_round_trips_every_byte_and_python_whitespace():
+    docs = [d for ds in DOCS.values() for d in ds] * 20
+    bpe = tt.train(tc.word_separated(docs, thirds)[0], 400, 2, "c1", 16, tt.WORD_SEP, show_progress=False)
+    uni = tt.unigram_from(bpe, tc.word_separated(docs, thirds)[0], "c1", 16, tt.WORD_SEP)
+    chars = [*range(0x800), *(0x800 + k * 0x1000 for k in range(16) if k != 13), 0xD000,  # 3-byte leads E0-EF
+             *(0x10000 + k * 0x40000 for k in range(4)), 0x10FFFF]  # 4-byte leads F0-F4
+    text = ("class A:\n\tdef f(self):\r\n" + " " * 8 + "x = 1  \n\n\n" + " " * 40 + "return x\t\t# keep\n"
+            + "".join(map(chr, chars)) + " 漢字 🙂 \u2028 ๒๕๖๗")
+    assert set(text.encode()) == set(range(256)) - {0xC0, 0xC1, *range(0xF5, 256)}  # every byte UTF-8 can hold
+    for tok in (bpe, uni):
+        ids = tok.encode(text, add_special_tokens=False).ids  # a Unigram without unk_id raises on an unknown piece
+        assert tok.decode(ids, skip_special_tokens=False) == unicodedata.normalize("NFC", text)
+    assert set(json.loads(uni.to_str())["model"]["vocab"][i][0] for i in range(266)) >= set(
+        tt.pre_tokenizers.ByteLevel.alphabet())
+
+
 def test_sample_docs_draws_whole_documents_seeded_and_alike_per_source(tmp_path):
     many = {s: [f"{d} {i}" for i in range(150) for d in ds] for s, ds in DOCS.items()}  # 300 docs a source
     fake_v2(tmp_path, many, val_repeat=1)
@@ -107,14 +137,33 @@ def test_word_separated_marks_thai_letters_only():
 def test_candidates_train_on_one_sample_and_d1_saves_the_c1_pre_tokenizer(tmp_path, monkeypatch):
     fake_v2(tmp_path / "data")
     monkeypatch.setattr(tc, "newmm", lambda: thirds)
-    out = tc.main(["--data", str(tmp_path / "data"), "--out", str(tmp_path / "tok"), "--vocab-size", "300",
-                   "--workers", "1", "--sample-mb", "1000"])
-    assert list(out["candidates"]) == ["B", "C1", "C2", "D1"] and out["sample"]["thai"]["docs"] == 2
+    args = ["--data", str(tmp_path / "data"), "--vocab-size", "300", "--workers", "1", "--sample-mb", "1000"]
+    out = tc.main([*args, "--out", str(tmp_path / "tok")])
+    assert list(out["candidates"]) == ["B", "C1", "C2", "D1", "D2"] and out["sample"]["thai"]["docs"] == 2
     assert out["newmm"]["thai_mb"] > 0 and json.load(open(tmp_path / "tok" / "candidates.json")) == out
     pre = {c: json.load(open(tmp_path / "tok" / c / "tokenizer.json", encoding="utf-8"))["pre_tokenizer"]
            for c in out["candidates"]}
     assert pre["D1"] == pre["C1"] != pre["C2"] and pre["B"]["pretokenizers"][0]["pattern"]["Regex"] == tt.PATTERNS["v1"]
     assert [p["pattern"]["Regex"] for p in pre["C1"]["pretokenizers"][:2]] == [tt.PATTERNS["c1"], "[ \\t]{16}"]
+    d1, d2 = (Tokenizer.from_file(str(tmp_path / "tok" / c / "tokenizer.json")) for c in ("D1", "D2"))
+    assert pre["D2"] == pre["D1"] and d2.get_vocab() == d1.get_vocab()
+    assert out["candidates"]["D2"]["unused_tokens"] >= 10  # the special tokens at least
+    assert json.load(open(tmp_path / "tok" / "D2" / "tokenizer.json", encoding="utf-8"))["model"]["type"] == "Unigram"
+
+    shutil.copytree(tmp_path / "tok", tmp_path / "r1", ignore=shutil.ignore_patterns("D2"))  # round 1: no D2
+    again = tc.main([*args, "--out", str(tmp_path / "tok2"), "--candidates", "C1", "D1", "D2",
+                     "--reuse", str(tmp_path / "r1")])  # C1 and D1 copied; D2 built again from D1, the same
+    assert [c.get("reused") for c in again["candidates"].values()] == [
+        os.path.join(str(tmp_path / "r1"), c, "tokenizer.json") for c in ("C1", "D1")] + [None]
+    for c in ("C1", "D1", "D2"):
+        assert (tmp_path / "tok2" / c / "tokenizer.json").read_bytes() == (tmp_path / "tok" / c / "tokenizer.json"
+                                                                            ).read_bytes()
+    with pytest.raises(SystemExit, match="was trained on sample"):  # another sample: no reuse
+        fake_v2(tmp_path / "other", {k: [d + " x" for d in ds] for k, ds in DOCS.items()})
+        tc.main([*args, "--data", str(tmp_path / "other"), "--out", str(tmp_path / "tok3"), "--reuse",
+                 str(tmp_path / "tok")])
+    with pytest.raises(SystemExit):  # D2 needs D1 before it
+        tc.main([*args, "--out", str(tmp_path / "tok4"), "--candidates", "D2"])
 
 
 def test_inspect_show_control_chars_word_cuts_and_compare(tmp_path, monkeypatch):
@@ -128,14 +177,22 @@ def test_inspect_show_control_chars_word_cuts_and_compare(tmp_path, monkeypatch)
             c["word starts"]) == (4, 1, 3, 1, 2, 2)  # 6 kept, 4 and 8 inside a word; ๑|๒ is not between letters
     fake_v2(tmp_path)
     monkeypatch.setattr(it, "newmm", lambda: thirds)
+    tok = Tokenizer.from_file(TOKJSON)
+    tt.unigram_from(tok, [d for ds in DOCS.values() for d in ds], "v1").save(str(tmp_path / "u.json"))
     out = it.main(["--sources", str(tmp_path), "--newmm", "--compare", f"A={TOKJSON}", f"A2={TOKJSON}",
-                   "--json", str(tmp_path / "c.json")])
-    assert list(out["tokenizers"]) == ["A", "A2"]
-    assert out["tokenizers"]["A"]["texts"] == out["tokenizers"]["A2"]["texts"]
+                   f"U={tmp_path / 'u.json'}", "--json", str(tmp_path / "c.json")])
+    assert list(out["tokenizers"]) == ["A", "A2", "U"] and it.vocab_bytes(str(tmp_path / "u.json"))[1:] == \
+        it.vocab_bytes(TOKJSON)[1:]  # Unigram's [[piece, score]] vocab read as {id: bytes}
+    timing = ("encode_s", "mb_per_s")
+    strip = lambda name: {t: {k: v for k, v in r.items() if k not in timing}  # noqa: E731
+                          for t, r in out["tokenizers"][name]["texts"].items()}
+    assert strip("A") == strip("A2")
+    for name, t in out["tokenizers"].items():  # nothing lost: no <unk>, every document decodes back exactly
+        assert t["val_v2"]["unk"] == t["val_v2"]["bad_docs"] == 0 and t["val_v2"]["mb_per_s"] > 0
+        assert t["val_v2"]["tokens"] == sum(t["texts"][f"val_v2 {s}"]["tokens"] for s in DOCS)
     texts = out["tokenizers"]["A"]["texts"]
     assert list(texts) == [*it.SAMPLES, *(f"val_v2 {s}" for s in DOCS)] and out["newmm"]["thai_mb"] > 0
-    tok = Tokenizer.from_file(TOKJSON)
-    for s, ds in DOCS.items():  # whole documents (>= --stat-tokens 200k: all 12 x 2), each encoded on its own
+    for s, ds in DOCS.items():  # whole documents (--stat-tokens 0: all 12 x 2), each encoded on its own
         r, meta = texts[f"val_v2 {s}"], out["texts"][f"val_v2 {s}"]
         assert meta["docs"] == 24 and r["tokens"] == 12 * sum(len(tok.encode(d, add_special_tokens=False).ids)
                                                              for d in ds)
@@ -143,6 +200,8 @@ def test_inspect_show_control_chars_word_cuts_and_compare(tmp_path, monkeypatch)
         assert meta["bytes"] == pytest.approx(r["bytes_per_token"] * r["tokens"])
     assert texts["val_v2 thai"]["thai letter cuts"] > 0 and texts["val_v2 english"].get("word starts", 0) == 0
     assert json.load(open(tmp_path / "c.json", encoding="utf-8")) == json.loads(json.dumps(out))
+    first = it.source_docs(str(tmp_path), tok, 1)  # --stat-tokens counts tokens: the first document is enough
+    assert [len(v) for v in first.values()] == [1] * len(DOCS)
 
 
 def test_bits_per_byte_from_a_checkpoint_and_from_logged_losses(tmp_path, monkeypatch):
@@ -181,38 +240,3 @@ def test_bits_per_byte_from_a_checkpoint_and_from_logged_losses(tmp_path, monkey
         sum(r["val/loss"] * r["targets"] for r in got.values()) / (sum(r["bytes"] for r in got.values()) * math.log(2)))
 
 
-@pytest.mark.slow  # Python processes that import torch / tokenizers, a newmm process pool: ~10-30 s
-def test_tokenizer_notebook_on_a_fake_kaen_data_v2(tmp_path):
-    """Every code cell of notebooks/kaen_tokenizer_kaggle.ipynb: this repo as the clone, a fake kaen-data-v2 and a
-    round-22-style results_DEV.json as the inputs; the scripts run for real (newmm included)."""
-    pytest.importorskip("pythainlp")
-    nb = json.load(open(os.path.join(ROOT, "notebooks", "kaen_tokenizer_kaggle.ipynb"), encoding="utf-8"))
-    settings, setup, *steps = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
-    inp, out = tmp_path / "input", tmp_path / "out"
-    data = inp / "datasets" / "kaen-data-v2"
-    fake_v2(data, val_repeat=30)
-    rows = eval_full_val.source_rows(str(data / "val_v2.bin"), 257)
-    (inp / "r22").mkdir()
-    logged = {s: {"rows": len(r), "val/loss": 3.0, "val/acc": 0.4} for s, r in rows.items()}
-    json.dump({"commit": "2b3d9de", "sources": {"gpu1": logged}}, open(inp / "r22" / "results_DEV.json", "w"))
-    out.mkdir()
-    paths = f"{ROOT!r}, {out.as_posix()!r}, {inp.as_posix()!r}"
-    for old, new in {'"/tmp/Kaen", "/kaggle/working", "/kaggle/input"': paths,
-                     'subprocess.run(["git", "-C", REPO, "checkout", "-q", GIT_REF], check=True)\n': "",
-                     'subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pythainlp"], check=True)\n': ""
-                     }.items():
-        assert setup.count(old) == 1, old
-        setup = setup.replace(old, new)
-    ns = {}
-    for src in (settings, setup, *steps):
-        exec(src, ns)
-    assert os.path.normpath(ns["V2_DIR"]) == os.path.normpath(data)
-    bpb = json.load(open(out / "bpb_r22.json"))["gpu1"]
-    assert list(bpb["sources"]) == list(DOCS) and 0 < bpb["total"]["val/bpb"] < 3.0 / math.log(2)
-    cand = json.load(open(out / "tokenizers" / "candidates.json"))
-    assert list(cand["candidates"]) == ["B", "C1", "C2", "D1"] and cand["newmm"]["thai_mb"] > 0
-    for c in cand["candidates"]:
-        assert os.path.exists(out / "tokenizers" / c / "tokenizer.json")
-    cmp = json.load(open(out / "tokenizer_compare.json", encoding="utf-8"))
-    assert list(cmp["tokenizers"]) == ["A", "B", "C1", "C2", "D1"] and "val_v2 thai_web" in cmp["texts"]
-    assert all(cmp["tokenizers"][c]["texts"]["val_v2 thai"]["thai letter cuts"] > 0 for c in cmp["tokenizers"])

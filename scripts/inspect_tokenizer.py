@@ -1,15 +1,17 @@
-"""Inspect a byte-level BPE tokenizer.json before designing tokenizer_v2: its vocabulary by kind (Thai, Latin, digits,
-whitespace, symbols, pieces of a UTF-8 character), and its cuts on Thai Wikipedia, Thai web, Python and numbers, with
-the counts to improve on: Thai vowel / tone marks cut off their consonant, leading vowels (เ แ โ ใ ไ) cut off the
-consonant after them, cuts inside a character, multi-digit tokens, indentation tokens. With --newmm, also the Thai
-cuts that fall inside a word and the word starts kept as cuts, against PyThaiNLP's newmm (pip install pythainlp).
+"""Inspect a byte-level tokenizer.json (BPE or Unigram) before designing tokenizer_v2: its vocabulary by kind (Thai,
+Latin, digits, whitespace, symbols, pieces of a UTF-8 character), and its cuts on Thai Wikipedia, Thai web, Python and
+numbers, with the counts to improve on: Thai vowel / tone marks cut off their consonant, leading vowels (เ แ โ ใ ไ)
+cut off the consonant after them, cuts inside a character, multi-digit tokens, indentation tokens. With --newmm, also
+the Thai cuts that fall inside a word and the word starts kept as cuts, against PyThaiNLP's newmm (pip install
+pythainlp).
 
     python scripts/inspect_tokenizer.py                                       # tokenizer/tokenizer.json, built-in text
     python scripts/inspect_tokenizer.py --sources /kaggle/input/kaen-data-v2  # + each val_v2.bin source's own text
     python scripts/inspect_tokenizer.py --sources DIR --newmm --compare A=tokenizer/tokenizer.json B=B/tokenizer.json
 
 --compare encodes the same text with every tokenizer: val_v2.bin's ids are decoded with --tokenizer (the one the data
-was encoded with), one document at a time.
+was encoded with), one document at a time. Per tokenizer and text, also: encode speed (encode_batch, every core),
+<unk> tokens, and the documents that do not decode back exactly; and the totals over all of val_v2.
 """
 from __future__ import annotations
 
@@ -57,8 +59,9 @@ def vocab_bytes(path: str) -> tuple[dict, dict, set]:
     """A tokenizer.json's raw json, {id: its bytes} of the regular tokens, and the special ids."""
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
-    dec, special = byte_decoder(), {a["id"] for a in raw["added_tokens"]}
-    return raw, {i: bytes(dec[ch] for ch in s) for s, i in raw["model"]["vocab"].items() if i not in special}, special
+    dec, special, v = byte_decoder(), {a["id"] for a in raw["added_tokens"]}, raw["model"]["vocab"]
+    ids = v.items() if isinstance(v, dict) else ((s, i) for i, (s, _) in enumerate(v))  # BPE {s: id}, Unigram [[s, x]]
+    return raw, {i: bytes(dec[ch] for ch in s) for s, i in ids if i not in special}, special
 
 
 def token_lengths(path: str) -> list[int]:
@@ -199,23 +202,25 @@ def row(name: str, r: dict, words: bool) -> str:
     return (f"  {name:>9} {r['tokens']:9,} tok {r['bytes_per_token']:6.2f} B/tok {r['chars_per_token']:5.2f} ch/tok | "
             f"Thai cuts {r.get('thai cuts', 0):,}: mark off {r.get('mark cut off', 0) / thai:.1%}, "
             f"lead off {r.get('leading vowel cut off', 0) / thai:.1%}{w} | "
-            f"inside a char {r.get('inside a character', 0):,}\n"
+            f"inside a char {r.get('inside a character', 0):,} | unk {r['unk']:,}, not round-trip {r['bad_docs']:,} | "
+            f"{r['mb_per_s']:.1f} MB/s\n"
             f"  {'':9} kinds: " + ", ".join(f"{k} {v / r['tokens']:.0%}" for k, v in
                                              sorted(r["kinds"].items(), key=lambda kv: -kv[1])))
 
 
 def source_docs(data_dir: str, tok: Tokenizer, stat_tokens: int) -> dict[str, list[str]]:
-    """{"val_v2 <source>": whole documents from the start of each source of val_v2.bin, at least stat_tokens tokens}:
-    cut at <|eos|>, decoded with tok (the data's tokenizer) and stripped, as prepare_data wrote them."""
+    """{"val_v2 <source>": whole documents from the start of each source of val_v2.bin, at least stat_tokens tokens
+    (0: all)}: cut at <|eos|>, decoded with tok (the data's tokenizer) and stripped, as prepare_data wrote them."""
     m = json.load(open(os.path.join(data_dir, "manifest.json")))
     stream, eos = np.fromfile(os.path.join(data_dir, "val_v2.bin"), dtype=np.uint16), tok.token_to_id("<|eos|>")
     sizes, out = [m["sources"][s]["val_tokens"] for s in m["train_order"]], {}
     for s, seg in zip(m["train_order"], np.split(stream, np.cumsum(sizes)[:-1])):
-        bounds, ids = [-1, *np.flatnonzero(seg == eos).tolist(), len(seg)], []
+        bounds, ids, n = [-1, *np.flatnonzero(seg == eos).tolist(), len(seg)], [], 0
         for a, b in zip(bounds, bounds[1:]):
-            if len(ids) >= stat_tokens:
+            if stat_tokens and n >= stat_tokens:
                 break
             ids.append(seg[a + 1 : b].tolist())
+            n += b - a
         out[f"val_v2 {s}"] = [d for d in (t.strip() for t in tok.decode_batch(ids, skip_special_tokens=False)) if d]
     return out
 
@@ -226,7 +231,7 @@ def main(argv=None) -> dict:
                     help="the tokenizer to inspect, and the one val_v2.bin was encoded with (decodes it)")
     ap.add_argument("--compare", nargs="+", metavar="NAME=PATH", help="inspect these tokenizers side by side instead")
     ap.add_argument("--sources", help="a kaen-data-v2 directory: also each source's text from val_v2.bin")
-    ap.add_argument("--stat-tokens", type=int, default=200_000, help="val_v2 tokens per source for the stats")
+    ap.add_argument("--stat-tokens", type=int, default=0, help="val_v2 tokens per source for the stats (0: all)")
     ap.add_argument("--newmm", action="store_true", help="count Thai cuts inside a newmm word (pip install pythainlp)")
     ap.add_argument("--show", type=int, default=80, help="tokens to print per text and tokenizer")
     ap.add_argument("--json", help="write the numbers here")
@@ -248,23 +253,40 @@ def main(argv=None) -> dict:
         print(f"\nnewmm word starts: {thai_mb:.2f} MB of Thai runs in {out['newmm']['s']:.1f} s")
     toks = {}
     for name, path in paths.items():
-        _, vocab, _ = vocab_bytes(path)
-        toks[name] = Tokenizer.from_file(path), vocab
+        raw, vocab, _ = vocab_bytes(path)
+        tok, m = Tokenizer.from_file(path), raw["model"]
+        unk = m.get("unk_id") if m["type"] == "Unigram" else tok.token_to_id(m.get("unk_token") or "")
+        toks[name] = tok, vocab, unk
     for text, ds in docs.items():
         nb = sum(len(d.encode()) for d in ds)
         ws = sum(map(len, starts[text])) if starts else None
         out["texts"][text] = {"docs": len(ds), "bytes": nb, "word_starts": ws}
         print(f"\n[{text}] {len(ds):,} docs, {nb:,} bytes" + (f", {ws:,} newmm word starts" if starts else ""))
         cuts = []
-        for name, (tok, vocab) in toks.items():
-            pieces = [[vocab[i] for i in e.ids if i in vocab]  # no special tokens
-                      for e in tok.encode_batch(ds, add_special_tokens=False)]
-            r = out["tokenizers"][name]["texts"][text] = text_stats(pieces, starts.get(text))
+        for name, (tok, vocab, unk) in toks.items():
+            t0 = time.perf_counter()
+            ids = [e.ids for e in tok.encode_batch(ds, add_special_tokens=False)]
+            dt = time.perf_counter() - t0
+            back = tok.decode_batch(ids, skip_special_tokens=False)
+            pieces = [[vocab[i] for i in x if i in vocab] for x in ids]  # no special tokens
+            r = out["tokenizers"][name]["texts"][text] = {
+                **text_stats(pieces, starts.get(text)), "encode_s": dt, "mb_per_s": nb / 1e6 / max(dt, 1e-9),
+                "unk": sum(x.count(unk) for x in ids), "bad_docs": sum(a != b for a, b in zip(ds, back))}
             print(row(name, r, bool(starts)))
             first = pieces[0][: args.show]
             more = " ..." if r["tokens"] > len(first) else ""
             cuts.append(f"  {name:>9}: " + "\u2502".join(map(show, first)) + more)  # │ between tokens
         print("\n".join(cuts))
+    val = [t for t in out["texts"] if t.startswith("val_v2 ")]
+    if val:
+        nb = sum(out["texts"][t]["bytes"] for t in val)
+        print(f"\n[val_v2, all {len(val)} sources] {nb:,} bytes; encode_batch on {os.cpu_count()} CPUs")
+        for name, t in out["tokenizers"].items():
+            r = {k: sum(t["texts"][x][k] for x in val) for k in ("tokens", "encode_s", "unk", "bad_docs")}
+            t["val_v2"] = {**r, "bytes_per_token": nb / r["tokens"], "mb_per_s": nb / 1e6 / r["encode_s"]}
+            print(f"  {name:>9} {r['tokens']:10,} tok {nb / r['tokens']:6.2f} B/tok | encode "
+                  f"{t['val_v2']['mb_per_s']:5.1f} MB/s ({1000 / t['val_v2']['mb_per_s'] / 60:.1f} min/GB) | "
+                  f"unk {r['unk']:,} | not round-trip {r['bad_docs']:,} docs")
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump(out, f, ensure_ascii=False, indent=1)
