@@ -1,17 +1,24 @@
 """Inspect a byte-level BPE tokenizer.json before designing tokenizer_v2: its vocabulary by kind (Thai, Latin, digits,
 whitespace, symbols, pieces of a UTF-8 character), and its cuts on Thai Wikipedia, Thai web, Python and numbers, with
 the counts to improve on: Thai vowel / tone marks cut off their consonant, leading vowels (เ แ โ ใ ไ) cut off the
-consonant after them, cuts inside a character, multi-digit tokens, indentation tokens.
+consonant after them, cuts inside a character, multi-digit tokens, indentation tokens. With --newmm, also the Thai
+cuts that fall inside a word and the word starts kept as cuts, against PyThaiNLP's newmm (pip install pythainlp).
 
     python scripts/inspect_tokenizer.py                                       # tokenizer/tokenizer.json, built-in text
     python scripts/inspect_tokenizer.py --sources /kaggle/input/kaen-data-v2  # + each val_v2.bin source's own text
+    python scripts/inspect_tokenizer.py --sources DIR --newmm --compare A=tokenizer/tokenizer.json B=B/tokenizer.json
+
+--compare encodes the same text with every tokenizer: val_v2.bin's ids are decoded with --tokenizer (the one the data
+was encoded with), one document at a time.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import sys
+import time
 import unicodedata
 from collections import Counter
 
@@ -32,7 +39,10 @@ SAMPLES = {  # short texts of our own, one per kind the tokenizer must serve
 }
 MARKS = {chr(c) for c in (0x0E31, *range(0x0E34, 0x0E3B), *range(0x0E47, 0x0E4F))}  # sit on the consonant before
 LEAD = set("เแโใไ")  # written before the consonant they belong to
+THAI_DIGITS = set("๐๑๒๓๔๕๖๗๘๙")
 SHOW = {" ": "␣", "\n": "↵", "\t": "→"}
+THAI_RUN = re.compile("[\u0E00-\u0E7F]+")  # the Thai block, as the pre-tokenizer's Thai runs
+THAI_WORDS = re.compile("[\u0E00-\u0E4F\u0E5A-\u0E7F]+")  # Thai letters: the block without the digits ๐-๙
 
 
 def byte_decoder() -> dict[str, int]:
@@ -41,6 +51,42 @@ def byte_decoder() -> dict[str, int]:
     cs = bs + [256 + i for i in range(256 - len(bs))]
     bs += [b for b in range(256) if b not in bs]
     return {chr(c): b for b, c in zip(bs, cs)}
+
+
+def vocab_bytes(path: str) -> tuple[dict, dict, set]:
+    """A tokenizer.json's raw json, {id: its bytes} of the regular tokens, and the special ids."""
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
+    dec, special = byte_decoder(), {a["id"] for a in raw["added_tokens"]}
+    return raw, {i: bytes(dec[ch] for ch in s) for s, i in raw["model"]["vocab"].items() if i not in special}, special
+
+
+def token_lengths(path: str) -> list[int]:
+    """Bytes of text per token id (special tokens: 0), for bits per byte."""
+    _, vocab, special = vocab_bytes(path)
+    out = [0] * (max(*vocab, *special) + 1)
+    for i, b in vocab.items():
+        out[i] = len(b)
+    return out
+
+
+def newmm():
+    """PyThaiNLP's newmm word segmenter (safe mode: a very long run is cut into windows first, so no run hangs)."""
+    from pythainlp.tokenize.newmm import segment
+    return lambda run: segment(run, safe_mode=True)
+
+
+def word_starts(text: str, segment) -> set[int]:
+    """Char offsets inside the runs of Thai letters of text where segment(run) starts a new word (digits are left
+    to the digit rules)."""
+    out = set()
+    for m in THAI_WORDS.finditer(text):
+        words, k = segment(m.group()), m.start()
+        assert "".join(words) == m.group(), (m.group(), words)
+        for w in words[:-1]:
+            k += len(w)
+            out.add(k)
+    return out
 
 
 def kind(b: bytes) -> str:
@@ -65,18 +111,24 @@ def kind(b: bytes) -> str:
 
 
 def show(b: bytes) -> str:
+    """Printable: ␣ ↵ → for space / newline / tab, escapes for other control characters and line breaks (\\x0b,
+    \\x1c, \\u2028 ... would break the log's lines), <hex> for a piece of a UTF-8 character."""
     try:
-        return "".join(SHOW.get(c, c) for c in b.decode("utf-8"))
+        s = b.decode("utf-8")
     except UnicodeDecodeError:
         return f"<{b.hex()}>"
+    return "".join(SHOW.get(c) or (c if unicodedata.category(c) not in ("Cc", "Zl", "Zp") else
+                                   f"\\x{ord(c):02x}" if ord(c) < 256 else f"\\u{ord(c):04x}") for c in s)
 
 
-def cut_stats(pieces: list[bytes]) -> Counter:
+def cut_stats(pieces: list[bytes], starts: set[int] | None = None) -> Counter:
     """Over the cuts between tokens: Thai cuts, and those that cut a mark off its consonant, a leading vowel off the
-    consonant after it, or a character in two."""
-    c, full, k = Counter(), b"".join(pieces), 0
+    consonant after it, or a character in two. With starts (word_starts of the text): of the cuts between two Thai
+    letters, those inside a word, and the word starts that are cuts."""
+    c, full, k, ch = Counter(), b"".join(pieces), 0, 0
     for p in pieces[:-1]:
         k += len(p)
+        ch += sum(not 0x80 <= x < 0xC0 for x in p)  # characters begun so far = the char offset of a clean cut
         if 0x80 <= full[k] < 0xC0:  # a UTF-8 continuation byte: the cut is inside a character
             c["inside a character"] += 1
             continue
@@ -88,42 +140,26 @@ def cut_stats(pieces: list[bytes]) -> Counter:
             c["mark cut off"] += 1
         if left in LEAD:
             c["leading vowel cut off"] += 1
-        c["thai cuts"] += 0x0E00 <= ord(left) < 0x0E80 and 0x0E00 <= ord(right or " ") < 0x0E80
+        thai = 0x0E00 <= ord(left) < 0x0E80 and 0x0E00 <= ord(right or " ") < 0x0E80
+        c["thai cuts"] += thai
+        if thai and starts is not None and not {left, right} & THAI_DIGITS:  # between two Thai letters
+            c["thai letter cuts"] += 1
+            c["word start kept" if ch in starts else "cut inside a word"] += 1
+    if starts is not None:
+        c["word starts"] += len(starts)
     return c
 
 
-def report(name: str, ids: list[int], pieces: list[bytes], show_tokens: int) -> dict:
-    n, nbytes = len(ids), sum(map(len, pieces))
-    chars = len(b"".join(pieces).decode("utf-8", "replace"))
-    c, kinds = cut_stats(pieces), Counter(kind(p) for p in pieces)
-    thai = c["thai cuts"] or 1
-    print(f"\n[{name}] {n:,} tokens | {nbytes / n:.2f} B/tok, {chars / n:.2f} chars/tok | "
-          f"Thai cuts {c['thai cuts']:,}: "
-          f"mark cut off {c['mark cut off'] / thai:.1%}, leading vowel cut off {c['leading vowel cut off'] / thai:.1%} "
-          f"| cuts inside a character {c['inside a character']:,}")
-    print("  tokens: " + ", ".join(f"{k} {v / n:.0%}" for k, v in kinds.most_common()))
-    print("  " + "\u2502".join(show(p) for p in pieces[:show_tokens]) + (" ..." if n > show_tokens else ""))  # │
-    return {"tokens": n, "bytes_per_token": nbytes / n, "chars_per_token": chars / n, **c,
-            "kinds": dict(kinds)}
 
 
-def main(argv=None) -> dict:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--tokenizer", default=os.path.join(ROOT, "tokenizer", "tokenizer.json"))
-    ap.add_argument("--sources", help="a kaen-data-v2 directory: also each source's text from val_v2.bin")
-    ap.add_argument("--stat-tokens", type=int, default=200_000, help="val_v2 tokens per source for the stats")
-    ap.add_argument("--show", type=int, default=80, help="tokens to print per text")
-    ap.add_argument("--json", help="write the numbers here")
-    args = ap.parse_args(argv)
-
-    tok, raw = Tokenizer.from_file(args.tokenizer), json.load(open(args.tokenizer, encoding="utf-8"))
-    dec, special = byte_decoder(), {a["id"] for a in raw["added_tokens"]}
-    vocab = {i: bytes(dec[ch] for ch in s) for s, i in raw["model"]["vocab"].items() if i not in special}
-    print(f"{args.tokenizer}: {raw['model']['type']}, {len(vocab) + len(special):,} tokens ({len(special)} special), "
-          f"normalizer {(raw.get('normalizer') or {}).get('type')}")
-    print(f"pre-tokenizer split: {json.dumps(raw['pre_tokenizer'])[:400]}")
+def vocab_report(name: str, path: str) -> dict:
+    """Print a tokenizer's vocabulary by kind and the Thai / digit / whitespace token counts; return them."""
+    raw, vocab, special = vocab_bytes(path)
+    print(f"\n==== {name}: {path}: {raw['model']['type']}, {len(vocab) + len(special):,} tokens ({len(special)} "
+          f"special), normalizer {(raw.get('normalizer') or {}).get('type')}")
+    print(f"pre-tokenizer: {json.dumps(raw['pre_tokenizer'])[:600]}")
     kinds = Counter(kind(b) for b in vocab.values())
-    print(f"\nvocabulary by kind ({len(vocab):,} regular tokens):")
+    print(f"vocabulary by kind ({len(vocab):,} regular tokens):")
     for k, v in kinds.most_common():
         ex = [show(b) for b in vocab.values() if kind(b) == k][:8]
         print(f"  {k:14} {v:7,} {v / len(vocab):6.1%}   e.g. {' '.join(ex)}")
@@ -135,23 +171,100 @@ def main(argv=None) -> dict:
     spaces = sorted(len(b) for b in vocab.values() if b and set(b) == {32})
     lines = sorted(show(b) for b in vocab.values() if b and kind(b) == "whitespace" and set(b) != {32})
     print(f"Thai tokens starting with a vowel / tone mark: {len(marks):,} of {len(thai):,} "
-          f"({len(marks) / len(thai):.1%}), e.g. {' '.join(marks[:10])}")
+          f"({len(marks) / max(len(thai), 1):.1%}), e.g. {' '.join(marks[:10])}")
     print(f"Thai tokens ending with a leading vowel: {len(leads):,}, e.g. {' '.join(leads[:10])}")
     print(f"tokens with 2+ digits: {len(digits):,}, e.g. {' '.join(digits[:12])}")
     print(f"space-only tokens, by length: {spaces} | other whitespace: {' '.join(lines)}")
-    out = {"vocab_kinds": dict(kinds), "thai": len(thai), "thai_mark_first": len(marks), "thai_lead_last": len(leads),
-           "multi_digit": len(digits), "space_runs": spaces, "texts": {}}
+    return {"vocab_kinds": dict(kinds), "thai": len(thai), "thai_mark_first": len(marks), "thai_lead_last": len(leads),
+            "multi_digit": len(digits), "space_runs": spaces}
 
-    texts = {k: tok.encode(s).ids for k, s in SAMPLES.items()}
+
+def text_stats(docs: list[list[bytes]], starts: list[set] | None) -> dict:
+    """Tokens, B/tok, chars/tok, cut_stats summed over the documents (no cut between two documents), token kinds."""
+    c, kinds = Counter(), Counter()
+    for pieces, st in zip(docs, starts or [None] * len(docs)):
+        c.update(cut_stats(pieces, st))
+        kinds.update(kind(p) for p in pieces)
+    n = sum(map(len, docs)) or 1
+    nbytes = sum(len(p) for d in docs for p in d)
+    chars = sum(len(b"".join(d).decode("utf-8", "replace")) for d in docs)
+    return {"tokens": n, "bytes_per_token": nbytes / n, "chars_per_token": chars / n, **c, "kinds": dict(kinds)}
+
+
+def row(name: str, r: dict, words: bool) -> str:
+    thai = r.get("thai cuts", 0) or 1
+    inside = r.get("cut inside a word", 0) / (r.get("thai letter cuts", 0) or 1)
+    w = (f", inside a word {inside:.1%} | word starts kept "
+         f"{r.get('word start kept', 0) / max(r.get('word starts', 0), 1):.1%}") if words else ""
+    return (f"  {name:>9} {r['tokens']:9,} tok {r['bytes_per_token']:6.2f} B/tok {r['chars_per_token']:5.2f} ch/tok | "
+            f"Thai cuts {r.get('thai cuts', 0):,}: mark off {r.get('mark cut off', 0) / thai:.1%}, "
+            f"lead off {r.get('leading vowel cut off', 0) / thai:.1%}{w} | "
+            f"inside a char {r.get('inside a character', 0):,}\n"
+            f"  {'':9} kinds: " + ", ".join(f"{k} {v / r['tokens']:.0%}" for k, v in
+                                             sorted(r["kinds"].items(), key=lambda kv: -kv[1])))
+
+
+def source_docs(data_dir: str, tok: Tokenizer, stat_tokens: int) -> dict[str, list[str]]:
+    """{"val_v2 <source>": whole documents from the start of each source of val_v2.bin, at least stat_tokens tokens}:
+    cut at <|eos|>, decoded with tok (the data's tokenizer) and stripped, as prepare_data wrote them."""
+    m = json.load(open(os.path.join(data_dir, "manifest.json")))
+    stream, eos = np.fromfile(os.path.join(data_dir, "val_v2.bin"), dtype=np.uint16), tok.token_to_id("<|eos|>")
+    sizes, out = [m["sources"][s]["val_tokens"] for s in m["train_order"]], {}
+    for s, seg in zip(m["train_order"], np.split(stream, np.cumsum(sizes)[:-1])):
+        bounds, ids = [-1, *np.flatnonzero(seg == eos).tolist(), len(seg)], []
+        for a, b in zip(bounds, bounds[1:]):
+            if len(ids) >= stat_tokens:
+                break
+            ids.append(seg[a + 1 : b].tolist())
+        out[f"val_v2 {s}"] = [d for d in (t.strip() for t in tok.decode_batch(ids, skip_special_tokens=False)) if d]
+    return out
+
+
+def main(argv=None) -> dict:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--tokenizer", default=os.path.join(ROOT, "tokenizer", "tokenizer.json"),
+                    help="the tokenizer to inspect, and the one val_v2.bin was encoded with (decodes it)")
+    ap.add_argument("--compare", nargs="+", metavar="NAME=PATH", help="inspect these tokenizers side by side instead")
+    ap.add_argument("--sources", help="a kaen-data-v2 directory: also each source's text from val_v2.bin")
+    ap.add_argument("--stat-tokens", type=int, default=200_000, help="val_v2 tokens per source for the stats")
+    ap.add_argument("--newmm", action="store_true", help="count Thai cuts inside a newmm word (pip install pythainlp)")
+    ap.add_argument("--show", type=int, default=80, help="tokens to print per text and tokenizer")
+    ap.add_argument("--json", help="write the numbers here")
+    args = ap.parse_args(argv)
+
+    paths = (dict(x.split("=", 1) for x in args.compare) if args.compare else
+             {os.path.basename(os.path.dirname(os.path.abspath(args.tokenizer))) or "tokenizer": args.tokenizer})
+    out = {"texts": {}, "tokenizers": {n: {"path": p, **vocab_report(n, p), "texts": {}} for n, p in paths.items()}}
+    docs = {k: [s] for k, s in SAMPLES.items()}
     if args.sources:
-        m = json.load(open(os.path.join(args.sources, "manifest.json")))
-        stream = np.fromfile(os.path.join(args.sources, "val_v2.bin"), dtype=np.uint16)
-        sizes = [m["sources"][s]["val_tokens"] for s in m["train_order"]]
-        for s, seg in zip(m["train_order"], np.split(stream, np.cumsum(sizes)[:-1])):
-            texts[f"val_v2 {s}"] = seg[: args.stat_tokens].tolist()
-    for name, ids in texts.items():
-        ids = [i for i in ids if i in vocab]  # no special tokens (<|eos|> between documents)
-        out["texts"][name] = report(name, ids, [vocab.get(i, b"") for i in ids], args.show)
+        docs.update(source_docs(args.sources, Tokenizer.from_file(args.tokenizer), args.stat_tokens))
+    docs = {k: [unicodedata.normalize("NFC", d) for d in v] for k, v in docs.items()}  # as each tokenizer sees it
+    starts = {}
+    if args.newmm:
+        segment, t0 = newmm(), time.perf_counter()
+        starts = {k: [word_starts(d, segment) for d in v] for k, v in docs.items()}
+        thai_mb = sum(len(r.encode()) for v in docs.values() for d in v for r in THAI_WORDS.findall(d)) / 1e6
+        out["newmm"] = {"thai_mb": thai_mb, "s": time.perf_counter() - t0}
+        print(f"\nnewmm word starts: {thai_mb:.2f} MB of Thai runs in {out['newmm']['s']:.1f} s")
+    toks = {}
+    for name, path in paths.items():
+        _, vocab, _ = vocab_bytes(path)
+        toks[name] = Tokenizer.from_file(path), vocab
+    for text, ds in docs.items():
+        nb = sum(len(d.encode()) for d in ds)
+        ws = sum(map(len, starts[text])) if starts else None
+        out["texts"][text] = {"docs": len(ds), "bytes": nb, "word_starts": ws}
+        print(f"\n[{text}] {len(ds):,} docs, {nb:,} bytes" + (f", {ws:,} newmm word starts" if starts else ""))
+        cuts = []
+        for name, (tok, vocab) in toks.items():
+            pieces = [[vocab[i] for i in e.ids if i in vocab]  # no special tokens
+                      for e in tok.encode_batch(ds, add_special_tokens=False)]
+            r = out["tokenizers"][name]["texts"][text] = text_stats(pieces, starts.get(text))
+            print(row(name, r, bool(starts)))
+            first = pieces[0][: args.show]
+            more = " ..." if r["tokens"] > len(first) else ""
+            cuts.append(f"  {name:>9}: " + "\u2502".join(map(show, first)) + more)  # │ between tokens
+        print("\n".join(cuts))
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump(out, f, ensure_ascii=False, indent=1)

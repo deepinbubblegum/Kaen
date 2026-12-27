@@ -2,7 +2,10 @@
 
 Usage:
     python scripts/train_tokenizer.py --files data/raw/*.txt --out tokenizer/
+    python scripts/train_tokenizer.py --files data/raw/*.txt --out c1/ --pattern c1 --max-space-run 16
     python scripts/train_tokenizer.py --load tokenizer/ --encode data/raw/*.txt --encode-out data/train.bin
+
+--pattern: a name in PATTERNS (v1 = tokenizer/tokenizer.json's) or an Oniguruma regex of your own.
 """
 from __future__ import annotations
 
@@ -33,6 +36,15 @@ PRETOKENIZE_PATTERN = "|".join([
     r"[ \t]+(?![^ \t\r\n])",                   # whitespace run, leaving one space for the next word
     r"\s+",
 ])
+_THAI_RUN = r" ?[\u0E00-\u0E7F]+"
+_C1 = PRETOKENIZE_PATTERN.replace(_THAI_RUN, r" ?[\u0E00-\u0E4F\u0E5A-\u0E7F]+")  # Thai digits ๐-๙ go to \p{N}
+PATTERNS = {
+    "v1": PRETOKENIZE_PATTERN,
+    "c1": _C1,                                        # Thai digits one per token, like 0-9
+    "c2": _C1.replace(r"|\p{N}|", r"| ?\p{N}|"),       # + a space before a digit joins the digit
+}
+assert len(set(PATTERNS.values())) == 3, "a PATTERNS replace missed"
+WORD_SEP = "\x1f"  # train(word_sep=...): marks the word boundaries no merge may cross (stripped after training)
 
 SAMPLES = {
     "thai": "ภาษาไทยเป็นภาษาที่มีเอกลักษณ์ ไม่มีการเว้นวรรคระหว่างคำ ราคา ๑๒๓ บาท หรือ 456 บาท",
@@ -42,13 +54,22 @@ SAMPLES = {
 }
 
 
-def build_tokenizer() -> Tokenizer:
+def pre_tokenizer(pattern: str = PRETOKENIZE_PATTERN, max_space_run: int | None = None,
+                  word_sep: str | None = None) -> pre_tokenizers.PreTokenizer:
+    """Split by pattern, cut runs of spaces / tabs into pieces of at most max_space_run (so no whitespace token is
+    longer), then bytes. word_sep (training only): split at it first and drop it, so no merge crosses it."""
+    steps = [pre_tokenizers.Split(word_sep, behavior="removed")] if word_sep else []
+    steps.append(pre_tokenizers.Split(Regex(PATTERNS.get(pattern, pattern)), behavior="isolated"))
+    if max_space_run:
+        steps.append(pre_tokenizers.Split(Regex(f"[ \\t]{{{max_space_run}}}"), behavior="isolated"))
+    return pre_tokenizers.Sequence([*steps, pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)])
+
+
+def build_tokenizer(pattern: str = PRETOKENIZE_PATTERN, max_space_run: int | None = None,
+                    word_sep: str | None = None) -> Tokenizer:
     tok = Tokenizer(models.BPE(unk_token=None, byte_fallback=False))
     tok.normalizer = normalizers.NFC()
-    tok.pre_tokenizer = pre_tokenizers.Sequence([
-        pre_tokenizers.Split(Regex(PRETOKENIZE_PATTERN), behavior="isolated"),
-        pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
-    ])
+    tok.pre_tokenizer = pre_tokenizer(pattern, max_space_run, word_sep)
     tok.decoder = decoders.ByteLevel()
     return tok
 
@@ -58,18 +79,26 @@ def iter_files(files: list[str]) -> Iterator[str]:
         yield from iter_line_chunks(path)
 
 
-def train(texts: Iterable[str], vocab_size: int = VOCAB_SIZE, min_frequency: int = 2) -> Tokenizer:
-    tok = build_tokenizer()
+def train(texts: Iterable[str], vocab_size: int = VOCAB_SIZE, min_frequency: int = 2,
+          pattern: str = PRETOKENIZE_PATTERN, max_space_run: int | None = None, word_sep: str | None = None,
+          show_progress: bool = True) -> Tokenizer:
+    """BPE on texts. word_sep: the texts mark word boundaries with it; merges never cross them, and the tokenizer
+    returned encodes plain text (its pre-tokenizer without word_sep), so encoding needs no word segmenter."""
+    tok = build_tokenizer(pattern, max_space_run, word_sep)
     trainer = trainers.BpeTrainer(
         vocab_size=vocab_size,
         min_frequency=min_frequency,
         special_tokens=SPECIAL_TOKENS,
         initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
-        show_progress=True,
+        show_progress=show_progress,
     )
     # Special-token strings (e.g. the "<|eos|>" doc separator) must not be learned as BPE merges.
     tok.train_from_iterator((strip_special(t) for t in texts), trainer=trainer)
     assert tok.token_to_id("<|pad|>") == 0, "pad must be id 0"
+    if word_sep:
+        tok.pre_tokenizer = pre_tokenizer(pattern, max_space_run)
+        probe = f"ก{word_sep}ข"
+        assert tok.decode(tok.encode(probe).ids) == probe, "word_sep still in the pre-tokenizer"
     return tok
 
 
@@ -157,6 +186,8 @@ def main():
     ap.add_argument("--out", default="tokenizer", help="output directory")
     ap.add_argument("--vocab-size", type=int, default=VOCAB_SIZE)
     ap.add_argument("--min-frequency", type=int, default=2)
+    ap.add_argument("--pattern", default="v1", help=f"pre-tokenizer regex: one of {list(PATTERNS)} or a regex")
+    ap.add_argument("--max-space-run", type=int, help="cut space / tab runs into pieces of at most this many")
     ap.add_argument("--load", help="load an existing tokenizer dir instead of training")
     ap.add_argument("--encode", nargs="+", help="files to encode into a uint16 .bin stream")
     ap.add_argument("--encode-out", default="data/train.bin")
@@ -167,7 +198,8 @@ def main():
     else:
         if not args.files:
             ap.error("--files is required unless --load is given")
-        tokenizer = train(iter_files(expand(args.files)), args.vocab_size, args.min_frequency)
+        tokenizer = train(iter_files(expand(args.files)), args.vocab_size, args.min_frequency, args.pattern,
+                          args.max_space_run)
         os.makedirs(args.out, exist_ok=True)
         tokenizer.save(os.path.join(args.out, "tokenizer.json"))
         print(f"saved tokenizer ({tokenizer.get_vocab_size()} tokens) to {args.out}/tokenizer.json")

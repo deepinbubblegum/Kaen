@@ -22,7 +22,7 @@ TOKJSON = os.path.join(ROOT, "tokenizer", "tokenizer.json")
 def fake_data_v2(path) -> tuple[dict, dict]:
     """A kaen-data-v2 directory with a val_v2.bin of two sources (each one document + <|eos|>) and its manifest."""
     tok = Tokenizer.from_file(TOKJSON)
-    texts, eos = {"thai": "ช้างเอเชียเป็นสัตว์ใหญ่", "python": "def f(x):\n    return x\n"}, tok.token_to_id("<|eos|>")
+    texts, eos = {"thai": "ช้างเอเชียเป็นสัตว์ใหญ่", "python": "def f(x):\n    return x"}, tok.token_to_id("<|eos|>")
     seg = {k: tok.encode(t).ids + [eos] for k, t in texts.items()}
     os.makedirs(path, exist_ok=True)
     np.array(sum(seg.values(), []), dtype=np.uint16).tofile(os.path.join(path, "val_v2.bin"))
@@ -97,12 +97,13 @@ def test_inspect_tokenizer_bytes_cuts_and_sources(tmp_path):
 
     texts, seg = fake_data_v2(tmp_path)
     out = it.main(["--sources", str(tmp_path), "--json", str(tmp_path / "t.json")])
-    assert sum(out["vocab_kinds"].values()) == 32768 - 10 and out["multi_digit"] >= 1  # ๒๕: Thai digits merge
-    assert list(out["texts"]) == [*it.SAMPLES, "val_v2 thai", "val_v2 python"]
+    one = out["tokenizers"]["tokenizer"]  # no --compare: the --tokenizer, named after its directory
+    assert sum(one["vocab_kinds"].values()) == 32768 - 10 and one["multi_digit"] >= 1  # ๒๕: Thai digits merge
+    assert list(out["texts"]) == list(one["texts"]) == [*it.SAMPLES, "val_v2 thai", "val_v2 python"]
     for k, t in texts.items():  # each source's own tokens, its <|eos|> left out
-        r = out["texts"][f"val_v2 {k}"]
+        r = one["texts"][f"val_v2 {k}"]
         assert r["tokens"] == len(seg[k]) - 1 and r["bytes_per_token"] == len(t.encode()) / r["tokens"], r
-    assert out["texts"]["python"]["kinds"]["whitespace"] >= 5 and 4 in out["space_runs"] and 8 in out["space_runs"]
+    assert one["texts"]["python"]["kinds"]["whitespace"] >= 5 and {4, 8} <= set(one["space_runs"])
     assert json.load(open(tmp_path / "t.json", encoding="utf-8")) == json.loads(json.dumps(out))
 
 

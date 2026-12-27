@@ -12,6 +12,7 @@ dependencies = ["torch>=2.4", "pyyaml", "tokenizers>=0.19"]
 [project.optional-dependencies]
 dev = ["pytest"]
 data = ["datasets"]
+tokenizer = ["pythainlp"]  # newmm: tokenizer_candidates.py D1, inspect_tokenizer.py --newmm
 
 [tool.setuptools.packages.find]
 include = ["kaen*"]
