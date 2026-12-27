@@ -45,6 +45,19 @@ def load_config(path: str, overrides: list[str]) -> dict:
     return cfg
 
 
+def source_rows(path: str, row_len: int, key: str = "val_tokens") -> dict:
+    """{source: its rows} of a kaen-data-v2 token file (train.bin: key "train_tokens"; val_v2.bin: "val_tokens"): the
+    sources encoded one after the other in the train_order of the manifest.json beside it, each sources[name][key]
+    tokens long. Each source is cut into rows on its own, so no row runs into the next source. Rows of a lazy mmap."""
+    with open(os.path.join(os.path.dirname(path), "manifest.json")) as f:
+        m = json.load(f)
+    n, sizes = os.path.getsize(path) // 2, [m["sources"][s][key] for s in m["train_order"]]
+    assert sum(sizes) == n, f"{path}: {n:,} tokens, its manifest's sources {sum(sizes):,}"
+    stream = torch.from_file(path, shared=False, size=n, dtype=torch.int16)  # uint16 ids: & 0xFFFF when read
+    return {s: seg[: len(seg) // row_len * row_len].view(-1, row_len)
+            for s, seg in zip(m["train_order"], torch.split(stream, sizes))}
+
+
 class BlockData:
     """Rows of `row_len` tokens cut from a flat uint16 token file (data.train_bin / data.val_bin), or synthetic.
 
@@ -65,10 +78,19 @@ class BlockData:
             self.blocks = motifs[torch.randint(0, 64, (4096,), generator=pick)]
             return
         path = cfg["val_bin"] if split == "val" else cfg["train_bin"]
-        n = os.path.getsize(path) // 2
-        stream = torch.from_file(path, shared=False, size=n, dtype=torch.int16)  # uint16 ids: & 0xFFFF in batch()
-        self.blocks = stream[: (n // row_len) * row_len].view(-1, row_len)
-        print(f"[data] {split}: {len(self.blocks):,} blocks from {path}")
+        pick = cfg.get("train_sources") if split == "train" else None
+        if pick:  # some sources of a kaen-data-v2 train.bin, in its manifest's order
+            rows = source_rows(path, row_len, "train_tokens")
+            assert set(pick) <= set(rows), f"data.train_sources {pick}: {path} holds {list(rows)}"
+            segs = [r for s, r in rows.items() if s in pick]
+        else:
+            n = os.path.getsize(path) // 2
+            stream = torch.from_file(path, shared=False, size=n, dtype=torch.int16)  # uint16 ids: & 0xFFFF in batch()
+            segs = [stream[: (n // row_len) * row_len].view(-1, row_len)]
+        # a copy in RAM, 2 bytes a token: from_file is a lazy mmap, and random rows of kaen-data-v2's 1.2 GB train.bin
+        # on /kaggle/input are the suspect of round 22's 0.139 s/step (round 20, 78 MB: 0.119)
+        self.blocks = torch.cat(segs)
+        print(f"[data] {split}: {len(self.blocks):,} blocks from {path}" + (f" ({', '.join(pick)})" if pick else ""))
 
     def batch(self, batch_size: int) -> torch.Tensor:
         """The next world x batch_size rows of the epoch order (this rank's slice): ids [batch_size, row_len]."""

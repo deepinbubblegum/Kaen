@@ -32,6 +32,7 @@ data:
   train_bin: data/train.bin
   val_bin: data/val.bin
   synthetic: false
+  train_sources: null           # [names]: train on these sources of a kaen-data-v2 train.bin only (its manifest.json)
 
 train:
   seed: 1337

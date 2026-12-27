@@ -814,6 +814,32 @@ def test_two_lanes_of_one_seed_draw_every_source_from_step_1_and_match_until_the
     assert all(f0(s) == f1(s) for s in range(5730)) and f0(5730) < f1(5730) == 1.0  # gpu0 decays from 7161 - 1432
 
 
+def test_train_rows_in_ram_as_round_22_and_train_sources_cut_by_the_manifest(tmp_path):
+    """DEV round 23: the train rows are a copy in RAM at 2 bytes a token (not a mapping of the file), the whole
+    file cut exactly as in round 22; data.train_sources keeps some sources of a kaen-data-v2 train.bin, each cut into
+    rows on its own by manifest.json, so no row spans two sources; val ignores it."""
+    import numpy as np
+    L, sizes = 4, {"english": 41, "python": 30, "thai": 17, "thai_web": 26}  # no source a whole number of rows
+    tokens = np.concatenate([np.full(n, i + 1, dtype=np.uint16) for i, n in enumerate(sizes.values())])
+    tokens.tofile(tmp_path / "train.bin")
+    with open(tmp_path / "manifest.json", "w") as f:
+        json.dump({"train_order": list(sizes), "sources": {s: {"train_tokens": n} for s, n in sizes.items()}}, f)
+    cfg, cpu = {"train_bin": str(tmp_path / "train.bin"), "val_bin": str(tmp_path / "train.bin")}, torch.device("cpu")
+    whole = BlockData(cfg, L, 65536, "train", cpu, 1338)
+    pick = BlockData({**cfg, "train_sources": ["thai", "english"]}, L, 65536, "train", cpu, 1338)
+    val = BlockData({**cfg, "train_sources": ["thai"]}, L, 65536, "val", cpu, 1338)
+    (tmp_path / "train.bin").write_bytes(bytes(2 * 114))  # zeros: rows still mapped to the file would read them
+    ref = torch.from_numpy(tokens.astype(np.int16))[: 114 // L * L].view(-1, L)  # round 22's rows, across sources
+    assert whole.blocks.dtype == torch.int16 and torch.equal(whole.blocks, ref) and torch.equal(val.blocks, ref)
+    assert whole.batch(32).dtype == torch.long  # cast per batch
+    assert pick.blocks.dtype == torch.int16 and bool((pick.blocks == pick.blocks[:, :1]).all())  # one source a row
+    assert pick.blocks[:, 0].tolist() == [1] * (41 // L) + [3] * (17 // L)  # manifest order, whole rows only
+    assert sorted(pick.batch(len(pick.blocks))[:, 0].tolist()) == [1] * 10 + [3] * 4  # an epoch draws just those
+    tokens.tofile(tmp_path / "train.bin")
+    with pytest.raises(AssertionError, match=r"data.train_sources \['thai', 'web'\]"):
+        BlockData({**cfg, "train_sources": ["thai", "web"]}, L, 65536, "train", cpu, 1338)
+
+
 def _free_port() -> int:
     with socket.socket() as sk:
         sk.bind(("127.0.0.1", 0))
