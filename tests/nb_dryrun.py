@@ -915,12 +915,14 @@ assert ab[1] == "  graph AR         | gpu0 1.667 ms (+0.0%),  600.0 tok/s | gpu1
 assert "\nvs @" not in txt and "AR by step" not in txt and "equal time" not in txt, txt  # no DEV_EQTIME, no AR lane
 assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
 
-print("\n================ DEV 2lane, the Settings defaults (round 22: v1 recipe on kaen-data-v2, 7161 | 28644) ================")
+print("\n================ DEV 2lane, round 22 (v1 recipe on kaen-data-v2, 7161 | 28644) ================")
 V2 = f"{OUT}/kaen-data-v2"  # the setup's V2_DIR: manifest.json there (the fake per-source eval reads nothing)
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    d22 = phase("DEV", f'V2_DIR = "{V2}"', base=None)  # the Settings as they are, no input
+    d22 = phase("DEV", f'V2_DIR = "{V2}"\nDEV_N = 7161\nDEV_CFG = "configs/mtp_mini_kaggle_t4x2.yaml"\n'
+                'V1 = ["model.mtp_depth=0", "train.seed=1338"]\nDEV_GPU0_ARGS = V1\nDEV_GPU1_ARGS = V1 + ["train.max_steps=28644"]',
+                base=False)  # round 22's Settings, no input
 print(buf.getvalue())
 c, txt = dict(CMDS), buf.getvalue()
 # each lane trains, then its checkpoint on val_v2.bin by source; no MTP bench (AR lanes), nothing after the lanes
@@ -946,5 +948,28 @@ assert src[1] == "gpu0  |   3.9000 / 0.300 |   4.0000 / 0.310 |   4.1000 / 0.320
 assert src[2].startswith("gpu1  |") and src[3] == "rows  |            4,000 |            4,100 |            4,200 |            4,300"
 assert sorted(d22["sources"]) == ["gpu0", "gpu1"] and d22["sources"]["gpu1"]["thai_web"]["val/loss"] == 4.2, d22["sources"]
 assert d22["bench"] == {} and d22["inputs"] == {} and "input @" not in txt and "\nvs @" not in txt, txt
+assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
+
+print("\n================ DEV 2lane, the Settings defaults (round 23: kaen-data-v2 with and without thai_web) ================")
+CMDS.clear()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    d23 = phase("DEV", f'V2_DIR = "{V2}"', base=None)  # the Settings as they are, no input
+print(buf.getvalue())
+c, txt = dict(CMDS), buf.getvalue()
+assert LANES[-2:] == [{"0": ["gpu0", "gpu0_sources"], "1": ["gpu1", "gpu1_sources"]}, {}], LANES[-2:]
+assert all(d23["status"].values()) and len(c) == 4, (sorted(c), d23["status"])
+for n in ("gpu0", "gpu1"):  # one recipe, one seed, one length: only gpu1's sources differ
+    assert arg(c[n], "--config") == ["configs/mtp_mini_kaggle_t4x2.yaml"] and last(c[n], "train.max_steps") == "train.max_steps=7161"
+    assert last(c[n], "train.seed") == "train.seed=1338" and last(c[n], "model.mtp_depth") == "model.mtp_depth=0", c[n]
+    assert sorted(map(int, d23["runs"][n]["evals"])) == [1500, 3000, 4500, 6000, 7161], d23["runs"][n]["evals"]
+    assert c[f"{n}_sources"][1:] == ["scripts/eval_full_val.py", f"{OUT}/checkpoints/DEV/{n}/ckpt.pt", "--sources", V2,
+                                     "--json", f"{OUT}/logs/DEV/{n}_sources.json"], c[f"{n}_sources"]
+assert not any(x.startswith("data.train_sources") for x in c["gpu0"]), c["gpu0"]  # round 22's GPU0: every source
+assert [x for x in c["gpu1"] if x.startswith("data.train_sources")] == ["data.train_sources=[english,python,thai]"], c["gpu1"]
+assert "DEV 2lane gpu1: v1 7161 steps | --set model.mtp_depth=0 train.seed=1338 data.train_sources=[english,python,thai]" in txt
+assert "val_v2.bin by source (main head, final checkpoint): loss / acc" in txt, txt
+assert "gpu1 - AR by step: 1500 " in txt and " | 7161 " in txt and "(to " not in txt, txt  # one length: every eval
+assert d23["bench"] == {} and d23["inputs"] == {} and sorted(d23["sources"]) == ["gpu0", "gpu1"], d23
 assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
 print("\nDRY RUN OK")
