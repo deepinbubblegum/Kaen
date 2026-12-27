@@ -147,6 +147,16 @@ def trained_vr():
     return model
 
 
+@pytest.fixture(scope="module")
+def trained_v1():
+    """v1's shape (6 query heads over 2 KV heads: G = 3, no qk_norm) with value_residual and 3 MTP heads, trained on
+    the period-7 sequences: DEV round 21 decodes v1 speculatively."""
+    torch.manual_seed(0)
+    model = periodic_model(model=MTPLM(V, 48, 3, 6, 2, max_seq_len=256, mtp_depth=3, value_residual=True))
+    assert model.layers[0].attn.q_norm is None and len(model.mtp) == 3
+    return model
+
+
 def assert_trunk_cache_is_real(dec: StaticDecoder, model, prompt: torch.Tensor) -> None:
     """Every trunk block's static keys / mixed values at the real positions 0 .. n = the eager trunk's KV cache
     over the real sequence: a v1 read from a buffer a later block (or step) had overwritten would show here."""
@@ -163,12 +173,14 @@ def assert_trunk_cache_is_real(dec: StaticDecoder, model, prompt: torch.Tensor) 
 
 @pytest.mark.parametrize("dev", ["cpu", pytest.param("cuda", marks=needs_cuda)])
 @pytest.mark.parametrize("draft_k", [0, 1, 2, 3])  # 0: AR (prefill, then T = 1); k: verify forwards of T = k + 1
-def test_static_decoder_with_value_residual_is_lossless(dev, draft_k, trained_vr):
+@pytest.mark.parametrize("shape", ["trained_vr", "trained_v1"])  # qk_norm, G = 2 | v1: no qk_norm, G = 3
+def test_static_decoder_with_value_residual_is_lossless(dev, draft_k, shape, request):
     """fp32 StaticDecoder (CUDA graphs on CUDA) on a value_residual model: prompts of 1 to 30 tokens through one
     decoder give ar_greedy's tokens, drafts accepted (the pattern prompt) and rejected (the random ones), and the
     trunk's cache holds the eager keys / mixed values at every real position; l1 in the compute dtype."""
-    model = copy.deepcopy(trained_vr).to(dev)
-    prompts = [trained_vr.pattern[torch.arange(12) % 7][None]] + [
+    trained = request.getfixturevalue(shape)
+    model = copy.deepcopy(trained).to(dev)
+    prompts = [trained.pattern[torch.arange(12) % 7][None]] + [
         torch.randint(1, V, (1, n), generator=torch.Generator().manual_seed(n)) for n in (1, 5, 30)]
     dec = StaticDecoder(model, N, speculative=draft_k > 0, draft_k=draft_k or None, repetition_penalty=1.3,
                         max_len=30 + N + 2 * draft_k + 1)

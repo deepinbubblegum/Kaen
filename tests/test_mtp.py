@@ -35,9 +35,9 @@ def head_logits(model: MTPLM, ids: torch.Tensor) -> list[torch.Tensor]:
                                               for m, h in zip(model.mtp, model.mtp_hiddens(h0, ids))]
 
 
-def periodic_model(depth: int = D, **kw) -> MTPLM:
-    """Tiny MTP model trained on period-7 sequences, so its drafts are mostly accepted."""
-    model = tiny(depth, **kw)
+def periodic_model(depth: int = D, model: MTPLM | None = None, **kw) -> MTPLM:
+    """Tiny MTP model (or `model`, vocab V) trained on period-7 sequences, so its drafts are mostly accepted."""
+    model = model if model is not None else tiny(depth, **kw)
     pattern = torch.randint(1, V, (7,), generator=torch.Generator().manual_seed(1))
     opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
     for _ in range(150):
