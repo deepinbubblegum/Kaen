@@ -240,3 +240,41 @@ def test_bits_per_byte_from_a_checkpoint_and_from_logged_losses(tmp_path, monkey
         sum(r["val/loss"] * r["targets"] for r in got.values()) / (sum(r["bytes"] for r in got.values()) * math.log(2)))
 
 
+
+@pytest.mark.slow  # Python processes that import torch / tokenizers, a newmm process pool: ~10-30 s
+@pytest.mark.parametrize("r1", [True, False], ids=["round-1-attached", "no-round-1"])
+def test_tokenizer_notebook_on_a_fake_kaen_data_v2(tmp_path, r1):
+    """Every code cell of notebooks/kaen_tokenizer_kaggle.ipynb (round 2): this repo as the clone, a fake kaen-data-v2
+    and (r1) a round-1-style kaen-tokenizers-r1 as the inputs; the scripts run for real (newmm included)."""
+    pytest.importorskip("pythainlp")
+    nb = json.load(open(os.path.join(ROOT, "notebooks", "kaen_tokenizer_kaggle.ipynb"), encoding="utf-8"))
+    settings, setup, *steps = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+    inp, out = tmp_path / "input", tmp_path / "out"
+    data, old = inp / "datasets" / "kaen-data-v2", inp / "datasets" / "kaen-tokenizers-r1" / "tokenizers"
+    fake_v2(data, val_repeat=30)
+    if r1:  # round 1's output: B, C1, C2, D1 on the notebook's sample
+        tc.main(["--data", str(data), "--out", str(old), "--sample-mb", "400", "--seed", "1338", "--workers", "1",
+                 "--candidates", "B", "C1", "C2", "D1"])
+    out.mkdir()
+    paths = f"{ROOT!r}, {out.as_posix()!r}, {inp.as_posix()!r}"
+    for a, b in {'"/tmp/Kaen", "/kaggle/working", "/kaggle/input"': paths,
+                 'subprocess.run(["git", "-C", REPO, "checkout", "-q", GIT_REF], check=True)\n': "",
+                 'subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pythainlp"], check=True)\n': ""
+                 }.items():
+        assert setup.count(a) == 1, a
+        setup = setup.replace(a, b)
+    ns = {}
+    for src in (settings, setup, *steps):
+        exec(src, ns)
+    assert os.path.normpath(ns["V2_DIR"]) == os.path.normpath(data)
+    assert ns["R1_DIR"] is None if not r1 else os.path.normpath(ns["R1_DIR"]) == os.path.normpath(old)
+    cand = json.load(open(out / "tokenizers" / "candidates.json"))
+    assert list(cand["candidates"]) == ["C1", "D1", "D2"]
+    assert [bool(c.get("reused")) for c in cand["candidates"].values()] == [r1, r1, False]
+    for c in ("C1", "D1") if r1 else ():
+        assert (out / "tokenizers" / c / "tokenizer.json").read_bytes() == (old / c / "tokenizer.json").read_bytes()
+    cmp = json.load(open(out / "tokenizer_compare.json", encoding="utf-8"))
+    assert list(cmp["tokenizers"]) == ["A", "C1", "D1", "D2"] and "val_v2 thai_web" in cmp["texts"]
+    for t in cmp["tokenizers"].values():
+        assert t["texts"]["val_v2 thai"]["thai letter cuts"] > 0 and t["val_v2"]["mb_per_s"] > 0
+        assert t["val_v2"]["unk"] == t["val_v2"]["bad_docs"] == 0
