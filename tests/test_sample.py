@@ -105,3 +105,30 @@ def test_inspect_tokenizer_bytes_cuts_and_sources(tmp_path):
     assert out["texts"]["python"]["kinds"]["whitespace"] >= 5 and 4 in out["space_runs"] and 8 in out["space_runs"]
     assert json.load(open(tmp_path / "t.json", encoding="utf-8")) == json.loads(json.dumps(out))
 
+
+@pytest.mark.slow  # three Python processes that import torch: 10-40 s
+def test_sample_notebook_on_a_tiny_checkpoint(tmp_path):
+    """Every code cell of notebooks/kaen_sample_kaggle.ipynb: this repo as the clone, a tiny checkpoint and a fake
+    kaen-data-v2 as the inputs; the scripts run for real (8 new tokens a sample)."""
+    nb = json.load(open(os.path.join(ROOT, "notebooks", "kaen_sample_kaggle.ipynb"), encoding="utf-8"))
+    settings, setup, run_cell = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+    inp, out = tmp_path / "input", tmp_path / "out"
+    tiny_ckpt(inp / "kaen-v1-r22-28k" / "checkpoints" / "DEV" / "gpu1" / "ckpt.pt")
+    fake_data_v2(inp / "datasets" / "kaen-data-v2")
+    out.mkdir()
+    paths = f"{ROOT!r}, {out.as_posix()!r}, {inp.as_posix()!r}"
+    for old, new in {'"/tmp/Kaen", "/kaggle/working", "/kaggle/input"': paths,
+                     'subprocess.run(["git", "-C", REPO, "checkout", "-q", GIT_REF], check=True)\n': ""}.items():
+        assert setup.count(old) == 1, old
+        setup = setup.replace(old, new)
+    ns = {}
+    exec(settings, ns)
+    ns["MAX_NEW"] = 8
+    exec(setup, ns)
+    exec(run_cell, ns)
+    assert os.path.normpath(ns["V2_DIR"]) == os.path.normpath(inp / "datasets" / "kaen-data-v2")
+    assert list(json.load(open(out / "tokenizer_inspect.json", encoding="utf-8"))["texts"])[-2:] == [
+        "val_v2 thai", "val_v2 python"]
+    for name, n in (("greedy", 8), ("t0.8", 16)):  # 8 standard prompts, --n 2 for the draws
+        got = json.load(open(out / f"samples_{name}.json", encoding="utf-8"))["samples"]
+        assert len(got) == n and all(s["tokens"] <= 8 for s in got), (name, got)
