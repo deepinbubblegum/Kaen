@@ -793,6 +793,27 @@ def test_blockdata_reads_every_row_once_per_epoch_and_resumes_mid_stream(tmp_pat
     assert rows(resumed, 9) == got[42:]
 
 
+def test_two_lanes_of_one_seed_draw_every_source_from_step_1_and_match_until_the_shorter_decays(tmp_path):
+    """DEV round 22 on kaen-data-v2, whose train.bin holds its sources one after the other (english, python, thai,
+    thai_web): one permutation of every row from the first step, so 10% of the run already draws each source at its
+    share; two lanes of one seed (7161 / 28644 steps) read the same rows at the same LR until the shorter one decays."""
+    import numpy as np
+    L, share = 4, {1: 3910, 2: 2530, 3: 1650, 4: 1900}  # rows per source, as v2's 39.1 / 25.3 / 16.5 / 19.0%
+    np.concatenate([np.full(n * L, s, dtype=np.uint16) for s, n in share.items()]).tofile(tmp_path / "t.bin")
+    cfg = {"train_bin": str(tmp_path / "t.bin"), "val_bin": str(tmp_path / "t.bin")}
+    lane = lambda: BlockData(cfg, L, 65536, "train", torch.device("cpu"), 1338)  # noqa: E731
+    a, b = lane(), lane()
+    first = [a.batch(32) for _ in range(31)]  # 992 rows: ~10% of the file, as gpu0's 7161 steps of v2's 74,329
+    assert all(torch.equal(x, b.batch(32)) for x in first)
+    src = torch.cat(first)[:, 0].tolist()
+    assert len(set(src[:32])) == 4  # the first step already mixes every source
+    for s, n in share.items():
+        assert abs(src.count(s) / len(src) - n / sum(share.values())) < 0.04, (s, src.count(s))
+    tc = {"warmup_steps": 100, "lr": 1.5e-3, "min_lr": 1.5e-4, "schedule": "wsd", "decay_frac": 0.2}
+    f0, f1 = lr_lambda({**tc, "max_steps": 7161}), lr_lambda({**tc, "max_steps": 28644})
+    assert all(f0(s) == f1(s) for s in range(5730)) and f0(5730) < f1(5730) == 1.0  # gpu0 decays from 7161 - 1432
+
+
 def _free_port() -> int:
     with socket.socket() as sk:
         sk.bind(("127.0.0.1", 0))
