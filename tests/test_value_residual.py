@@ -292,24 +292,24 @@ def test_v2b_config_defaults_to_value_residual():
     assert cfg("mtp_mini_fast.yaml")["model"]["value_residual"] is False
 
 
-def test_v1_config_takes_round_20s_sets():
-    """configs/mtp_mini_kaggle_t4x2.yaml (v1, d384 x 6) holds every key DEV round 20 sets (load_config refuses a key
-    the file lacks): AR on Muon with fp16 NS + value_residual (v_lambda on blocks 1..5). Without them it is the old
-    v1: 22.03M params, no qk_norm, no v_lambda, AdamW only."""
+def test_v1_config_is_the_22m_recipe():
+    """configs/mtp_mini_kaggle_t4x2.yaml (v1, d384 x 6) defaults to the 22M recipe of DEV rounds 20-21: AR, no
+    qk_norm, value_residual (v_lambda on blocks 1..5), Muon with fp16 Newton-Schulz; round 20's lane --set items
+    change nothing. P1's MTP spec is 4 --set items away: 25.76M params at D=2, no v_lambda, AdamW only."""
     path = os.path.join(os.path.dirname(__file__), "..", "configs", "mtp_mini_kaggle_t4x2.yaml")
-    old = load_config(path, ["model.mtp_depth=0"])
-    m = MTPLM(**old["model"])
-    assert sum(p.numel() for p in m.parameters()) == 22_025_088 and m.layers[0].attn.q_norm is None
-    assert not any("v_lambda" in n for n, _ in m.named_parameters())
-    assert [type(o).__name__ for o in make_optimizer(m, {**old["train"], "fused_adamw": False})] == ["AdamW"]
-    new = load_config(path, ["model.mtp_depth=0", "train.seed=1338", "train.optimizer=muon", "train.muon_ns_dtype=fp16",
-                             "model.value_residual=true", "train.eval_every=500", "train.max_steps=6000",
-                             "train.warmup_steps=100", "train.schedule=wsd", "train.decay_frac=0.2", "train.eval_steps=[]",
-                             "train.save_every=0", "train.eval_vocab=8192"])  # + the notebook's DEVSET
-    m = MTPLM(**new["model"])
+    cfg = load_config(path, [])
+    m = MTPLM(**cfg["model"])
+    assert sum(p.numel() for p in m.parameters()) == 22_025_088 + 5 * 2 and not m.mtp and m.layers[0].attn.q_norm is None
     assert [n for n, _ in m.named_parameters() if "v_lambda" in n] == [f"layers.{l}.attn.v_lambda" for l in range(1, 6)]
-    opts = make_optimizer(m, {**new["train"], "fused_adamw": False})
+    opts = make_optimizer(m, {**cfg["train"], "fused_adamw": False})
     assert [type(o).__name__ for o in opts] == ["AdamW", "Muon"] and opts[1].ns_dtype == torch.float16
+    r20 = load_config(path, ["model.mtp_depth=0", "train.optimizer=muon", "train.muon_ns_dtype=fp16", "model.value_residual=true"])
+    assert r20 == cfg
+    p1 = load_config(path, ["model.mtp_depth=2", "model.value_residual=false", "train.optimizer=adamw", "train.muon_ns_dtype=null"])
+    m = MTPLM(**p1["model"])
+    assert sum(p.numel() for p in m.parameters()) == 25_764_480 and len(m.mtp) == 2
+    assert not any("v_lambda" in n for n, _ in m.named_parameters())
+    assert [type(o).__name__ for o in make_optimizer(m, {**p1["train"], "fused_adamw": False})] == ["AdamW"]
 
 
 @pytest.mark.slow  # trains in subprocesses (~30 s): pytest -m slow, or the Kaggle CPU notebook
