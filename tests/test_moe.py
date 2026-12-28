@@ -1,0 +1,151 @@
+"""model.moe_experts: trunk blocks swap the dense SwiGLU for blocks.MoE (top_k of n_experts SwiGLU experts per
+token, DeepSeek-V3 routing with a bias-only load balance), so a token costs the dense FLOPs while the layer holds
+n_experts / top_k times the weights."""
+import os
+import sys
+
+import pytest
+import torch
+
+from kaen.models.blocks import MoE, SwiGLU, swiglu_hidden
+from kaen.models.mtp_graph import StaticDecoder
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+import scoreboard as sb  # noqa: E402
+from test_mtp import V, _train, needs_cuda, tiny  # noqa: E402
+from train_ar_baseline import make_optimizer  # noqa: E402
+
+TC = {"weight_decay": 0.1, "lr": 1e-2, "betas": [0.9, 0.95], "fused_adamw": False, "muon_ns_dtype": "fp32"}
+
+
+def moe(dim=16, E=4, k=2, bias=None):
+    torch.manual_seed(0)
+    m = MoE(dim, E, k)
+    if bias is not None:
+        m.bias.copy_(torch.tensor(bias))
+    return m
+
+
+def test_matches_a_per_token_reference():
+    """Each token: its top_k experts by sigmoid affinity + bias, outputs weighted by the chosen affinities (without
+    the bias) renormalized to sum 1. The bias changes which experts run, never their weights."""
+    m = moe(bias=[0.0, 0.3, -0.2, 0.1])
+    x = torch.randn(2, 5, 16)
+    out = m(x)
+    ref = torch.zeros_like(x)
+    for i in range(2):
+        for j in range(5):
+            s = torch.sigmoid(m.router(x[i, j]))
+            top = (s + m.bias).topk(2).indices
+            for e in top:
+                ref[i, j] += s[e] / s[top].sum() * m.experts[e](x[i, j])
+    torch.testing.assert_close(out, ref)
+    plain = moe()  # same seed, same weights, bias 0: another choice of experts somewhere
+    assert not torch.allclose(plain(x), out)
+
+
+def test_default_hidden_keeps_the_dense_flops_per_token():
+    """hidden_dim 0: dense hidden // top_k (d384: 1024 // 2 = 512), so top_k experts hold the dense SwiGLU's
+    weights; idle_params is the rest, (E - k) / E of the experts."""
+    m = MoE(384, 8, 2)
+    dense = sum(p.numel() for p in SwiGLU(384).parameters())
+    assert swiglu_hidden(384) == 1024 and all(e.w_up.out_features == 512 for e in m.experts)
+    experts = sum(p.numel() for p in m.experts.parameters())
+    assert experts == 4 * dense and m.idle_params() == experts * 6 // 8 == 3 * dense
+
+
+def test_every_expert_gets_a_gradient_even_with_no_tokens():
+    """A bias that sends every token to experts 0 and 1: experts 2 and 3 run on 0 rows, so their weights get a zero
+    gradient rather than none (DDP needs a gradient for every parameter); the router learns through the weights."""
+    m = moe(bias=[10.0, 10.0, 0.0, 0.0])
+    m(torch.randn(3, 4, 16)).square().sum().backward()
+    assert all(p.grad is not None for p in m.parameters())
+    assert all(p.grad.abs().sum() == 0 for e in m.experts[2:] for p in e.parameters())
+    assert all(p.grad.abs().sum() > 0 for e in m.experts[:2] for p in e.parameters())
+    assert m.router.weight.grad.abs().sum() > 0
+
+
+def test_update_bias_moves_toward_the_less_loaded_experts():
+    """Training forwards count tokens per expert; update_bias adds rate to experts below the mean load, takes it
+    from those above, and starts a new count. Eval forwards count nothing."""
+    m = moe(bias=[1.0, 1.0, 0.0, 0.0])
+    m.eval()
+    m(torch.randn(2, 8, 16))
+    assert m.load.sum() == 0
+    m.train()
+    m(torch.randn(2, 8, 16))
+    assert m.load.tolist() == [16, 16, 0, 0]
+    m.update_bias(0.01)
+    torch.testing.assert_close(m.bias, torch.tensor([0.99, 0.99, 0.01, 0.01]))
+    assert m.load.sum() == 0
+    m.update_bias(0.01)  # nothing counted since: no step
+    torch.testing.assert_close(m.bias, torch.tensor([0.99, 0.99, 0.01, 0.01]))
+
+
+def test_mtplm_moe_trunk_dense_mtp_heads_and_checkpointing():
+    """moe_experts: every trunk block's mlp is a MoE, the MTP modules stay dense; the bias is saved (routing depends
+    on it), the load is not; grad_checkpoint recomputes the same routing, so every gradient matches."""
+    model = tiny(2, moe_experts=4)
+    assert all(isinstance(b.mlp, MoE) for b in model.layers)
+    assert all(isinstance(m.block.mlp, SwiGLU) for m in model.mtp)
+    sd = model.state_dict()
+    assert "layers.0.mlp.bias" in sd and "layers.0.mlp.load" not in sd
+    grads = []
+    for ckpt in (False, True):
+        model = tiny(0, moe_experts=4)
+        model.grad_checkpoint = ckpt
+        ids = torch.randint(0, V, (2, 16), generator=torch.Generator().manual_seed(0))
+        model(ids)[0].backward()
+        grads.append({n: p.grad for n, p in model.named_parameters()})
+    assert all(torch.allclose(grads[0][n], grads[1][n], atol=1e-6) for n in grads[0])
+    assert grads[0]["layers.1.mlp.router.weight"].abs().sum() > 0
+
+
+def test_scaled_residual_init_scales_every_expert():
+    plain, scaled = tiny(0, moe_experts=4), tiny(0, moe_experts=4, scaled_residual_init=True)
+    for a, b in zip(plain.layers[0].mlp.experts, scaled.layers[0].mlp.experts):
+        torch.testing.assert_close(b.w_down.weight, a.w_down.weight * 4 ** -0.5)
+        torch.testing.assert_close(b.w_up.weight, a.w_up.weight)
+
+
+def test_experts_and_router_on_muon_bias_not_a_parameter():
+    model = tiny(0, moe_experts=4)
+    adamw, muon = make_optimizer(model, {**TC, "optimizer": "muon"})
+    on_muon = {id(p) for g in muon.param_groups for p in g["params"]}
+    blk = model.layers[0].mlp
+    assert {id(p) for p in blk.parameters()} <= on_muon
+    assert all(b is not blk.bias for b in model.parameters())
+
+
+def test_scoreboard_counts_only_the_routed_experts():
+    """With the default hidden, a MoE model multiplies a token by the dense model's weights plus the routers."""
+    dense, m = tiny(0), tiny(0, moe_experts=4)
+    used_dense = sb.compute_params(dense, dense.lm_head.weight)[1]
+    total, used = sb.compute_params(m, m.lm_head.weight)
+    assert used == used_dense + sum(b.mlp.router.weight.numel() for b in m.layers)
+    assert total > sum(p.numel() for p in dense.parameters())
+
+
+def test_static_decoder_refuses_moe():
+    with pytest.raises(AssertionError, match="MoE"):
+        StaticDecoder(tiny(0, moe_experts=4).eval(), 8, cuda_graph=False)
+
+
+@needs_cuda
+def test_fp16_autocast_output_is_fp32_and_close():
+    """Under fp16 autocast the experts run in fp16, the mixing in fp32, and the output keeps the residual's fp32."""
+    m = moe().cuda()
+    x = torch.randn(4, 8, 16, device="cuda")
+    with torch.autocast("cuda", torch.float16):
+        y = m(x)
+    assert y.dtype == torch.float32
+    torch.testing.assert_close(y, m(x), atol=2e-3, rtol=2e-2)
+
+
+@pytest.mark.slow  # trains in subprocesses (~30 s): pytest -m slow, or the Kaggle CPU notebook
+def test_trainer_moe_on_two_ranks(tmp_path):
+    """--set model.moe_experts=4 under DDP (2 CPU ranks): the run ends (no rank waits on an unused expert), logs
+    the per-token params and the bias spread, and the checkpoint's bias has moved off zero."""
+    ck, _, log = _train(tmp_path, "moe", 2, 2, "model.moe_experts=4", "model.mtp_depth=0")
+    assert "per token (MoE: 4 experts, top 2)" in log and "[moe] routing bias max - min per block: 0 " in log, log
+    assert any(ck["model"][f"layers.{l}.mlp.bias"].abs().sum() > 0 for l in range(2))

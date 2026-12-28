@@ -25,6 +25,7 @@ from tokenizers import Tokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from kaen.models.blocks import MoE  # noqa: E402
 from kaen.models.mtp import MTPLM  # noqa: E402
 from train_ar_baseline import source_rows, strip_prefix  # noqa: E402
 
@@ -83,12 +84,14 @@ def stream_nats(nll, ids: torch.Tensor, seq_len: int, batch: int) -> tuple[float
 
 def compute_params(model: torch.nn.Module, out_weight: torch.Tensor, skip: str = "") -> tuple[int, int]:
     """(parameters, those a token's forward pass multiplies by): every parameter but the embedding tables (an output
-    head tied to one is counted: a token is multiplied by it) and those under the prefix `skip`."""
+    head tied to one is counted: a token is multiplied by it), those under the prefix `skip` and the MoE experts a
+    token is not routed to."""
     total = sum(p.numel() for p in model.parameters())
     tables = sum(m.weight.numel() for m in model.modules()
                  if isinstance(m, torch.nn.Embedding) and m.weight is not out_weight)
     unused = sum(p.numel() for name, p in model.named_parameters() if skip and name.startswith(skip))
-    return total, total - tables - unused
+    idle = sum(m.idle_params() for m in model.modules() if isinstance(m, MoE))
+    return total, total - tables - unused - idle
 
 
 def kaen_model(ckpt: str, tok_path: str, device):

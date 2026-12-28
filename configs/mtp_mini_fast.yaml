@@ -18,6 +18,9 @@ model:
   mtp_vocab: 0                  # > 0: MTP head CE over the top-K train.bin tokens only (the decode draft
                                 #   shortlist), targets outside it skipped; 0 = full vocabulary
   value_residual: false         # ResFormer: trunk blocks 1.. mix block 0's values in (learned v_lambda, no wd)
+  moe_experts: 0                # > 0: trunk FFNs are MoE (DeepSeek-V3 routing, bias-only load balance); 0 = dense
+  moe_top_k: 2                  # experts per token
+  moe_hidden: 0                 # expert hidden size; 0 = dense hidden // moe_top_k (the dense FLOPs per token)
 
 data:
   train_bin: data/train.bin

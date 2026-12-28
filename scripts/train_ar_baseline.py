@@ -23,6 +23,7 @@ import yaml
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from kaen.models.blocks import MoE  # noqa: E402
 from kaen.models.mtp import MTPLM  # noqa: E402
 from kaen.utils.amp import autocast_dtype  # noqa: E402
 from kaen.utils.muon import Muon  # noqa: E402
@@ -298,6 +299,7 @@ def main():
 
     model = MTPLM(**mc).to(device)
     n_params = sum(p.numel() for p in model.parameters())
+    moes = [m for m in model.modules() if isinstance(m, MoE)]
     depth = mc.get("mtp_depth", 0)
     ckpt_path = os.path.join(tc["out_dir"], "ckpt.pt")
     init = tc.get("init_from") or ""
@@ -312,6 +314,8 @@ def main():
     train_n = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"[model] {kind} {n_params / 1e6:.2f}M params" + (f" ({train_n / 1e6:.2f}M trained: trunk frozen)"
                                                               if train_n < n_params else "")
+          + (f", {(n_params - sum(m.idle_params() for m in moes)) / 1e6:.2f}M per token (MoE: "
+             f"{len(moes[0].experts)} experts, top {moes[0].top_k})" if moes else "")
           + f" | device={device} x {world} rank(s) | amp={amp_desc}")
     K = mc.get("mtp_vocab", 0) or tc.get("eval_vocab", 0)
     assert not (mc.get("mtp_vocab") and tc.get("eval_vocab")) or mc["mtp_vocab"] == tc["eval_vocab"], \
@@ -405,6 +409,8 @@ def main():
                 scaler.scale(l / accum).backward()
             loss, acc = loss + l.detach() / accum, acc + a.detach() / accum
         gnorm, skip = optimizer_step(model, opts, scheds, scaler, tc["grad_clip"])
+        for m in moes:  # rank 0's bias reaches every rank: DDP broadcasts buffers at each forward
+            m.update_bias()
         skipped += skip
         if step in (first, W, N):
             sync()
@@ -459,6 +465,9 @@ def main():
     lam = [(l, b.attn.v_lambda.tolist()) for l, b in enumerate(model.layers) if b.attn.v_lambda is not None]
     if lam:  # how much each block leans on block 0's values
         print("[value residual] v_lambda (own v / v1) per block: " + " | ".join(f"{l} {a:.3f}/{b:.3f}" for l, (a, b) in lam))
+    if moes:  # how hard load balancing had to push: a wide spread = a router that favours some experts
+        print("[moe] routing bias max - min per block: " + " | ".join(
+            f"{l} {(b.mlp.bias.max() - b.mlp.bias.min()).item():.3f}" for l, b in enumerate(model.layers)))
     if scaler.is_enabled():
         print(f"[amp] fp16 GradScaler: {skipped} of {N - step0} steps skipped (inf/NaN gradients), "
               f"final scale {scaler.get_scale():.0f}")

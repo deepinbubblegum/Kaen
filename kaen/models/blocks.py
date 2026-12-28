@@ -1,4 +1,4 @@
-"""Shared Transformer building blocks: RMSNorm, RoPE, SwiGLU, GQA attention, TransformerBlock."""
+"""Shared Transformer building blocks: RMSNorm, RoPE, SwiGLU, MoE, GQA attention, TransformerBlock."""
 from __future__ import annotations
 
 import torch
@@ -50,18 +50,69 @@ class RotaryEmbedding(nn.Module):
         return x * cos + self._rotate_half(x) * sin
 
 
+def swiglu_hidden(dim: int, multiple_of: int = 64) -> int:
+    """The dense SwiGLU's hidden size: 8 / 3 of dim, rounded up to a multiple of `multiple_of`."""
+    return multiple_of * ((int(8 * dim / 3) + multiple_of - 1) // multiple_of)
+
+
 class SwiGLU(nn.Module):
     def __init__(self, dim: int, hidden_dim: int | None = None, multiple_of: int = 64):
         super().__init__()
-        if hidden_dim is None:
-            hidden_dim = int(8 * dim / 3)
-            hidden_dim = multiple_of * ((hidden_dim + multiple_of - 1) // multiple_of)
+        hidden_dim = hidden_dim or swiglu_hidden(dim, multiple_of)
         self.w_gate = nn.Linear(dim, hidden_dim, bias=False)
         self.w_up = nn.Linear(dim, hidden_dim, bias=False)
         self.w_down = nn.Linear(hidden_dim, dim, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+class MoE(nn.Module):
+    """Mixture of SwiGLU experts in place of the dense SwiGLU. Each token goes to its top_k experts (DeepSeek-V3
+    routing: sigmoid affinities; the chosen ones, renormalized, weight the experts' outputs). Load balance without an
+    aux loss: a per-expert `bias` steers only the choice, and update_bias() (after each optimizer step) moves it
+    toward the experts that got fewer tokens. hidden_dim 0 = the dense hidden // top_k: a token then costs the dense
+    SwiGLU's FLOPs while the layer holds n_experts / top_k times its weights."""
+
+    def __init__(self, dim: int, n_experts: int, top_k: int = 2, hidden_dim: int = 0):
+        super().__init__()
+        assert 2 <= top_k <= n_experts, "top_k >= 2 (one expert's renormalized weight is 1: no router gradient)"
+        self.top_k = top_k
+        self.router = nn.Linear(dim, n_experts, bias=False)
+        self.experts = nn.ModuleList(SwiGLU(dim, hidden_dim or swiglu_hidden(dim) // top_k) for _ in range(n_experts))
+        self.register_buffer("bias", torch.zeros(n_experts))  # in checkpoints: the routing depends on it
+        self.register_buffer("load", torch.zeros(n_experts), persistent=False)  # tokens per expert since update_bias
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        flat = x.reshape(-1, x.shape[-1])
+        s = torch.sigmoid(self.router(flat).float())  # [N, E]
+        idx = (s + self.bias).topk(self.top_k, dim=-1).indices  # [N, k]
+        w = s.gather(1, idx)
+        w = (w / w.sum(-1, keepdim=True)).flatten()
+        e = idx.flatten()
+        order = e.argsort(stable=True)  # (token, slot) pairs grouped by expert
+        counts = torch.bincount(e, minlength=len(self.experts))
+        if self.training:
+            self.load += counts
+        n = counts.tolist()  # one host sync per layer
+        out = torch.zeros_like(flat)
+        # an expert with no tokens still runs (on 0 rows): every weight gets a gradient, as DDP expects
+        for expert, o in zip(self.experts, order.split(n)):
+            t = o // self.top_k
+            out.index_add_(0, t, (expert(flat[t]) * w[o, None]).to(out.dtype))
+        return out.view(x.shape)
+
+    def idle_params(self) -> int:
+        """Expert weights a token does not run through: (n_experts - top_k) of the n_experts."""
+        E = len(self.experts)
+        return sum(p.numel() for p in self.experts.parameters()) * (E - self.top_k) // E
+
+    @torch.no_grad()
+    def update_bias(self, rate: float = 1e-3) -> None:
+        """DeepSeek-V3's bias step: +rate for experts below the mean load since the last call, -rate above."""
+        if self.load.sum() > 0:
+            self.bias += rate * torch.sign(self.load.mean() - self.load)
+            self.load.zero_()
 
 
 class Attention(nn.Module):
@@ -128,12 +179,13 @@ class TransformerBlock(nn.Module):
     """Pre-norm block. Bidirectional by default (is_causal=False)."""
 
     def __init__(self, d_model: int, n_heads: int, dropout: float = 0.0, max_seq_len: int = 4096,
-                 n_kv_heads: int | None = None, qk_norm: bool = False, value_residual: bool = False):
+                 n_kv_heads: int | None = None, qk_norm: bool = False, value_residual: bool = False,
+                 moe: tuple[int, int, int] | None = None):
         super().__init__()
         self.norm1 = RMSNorm(d_model)
         self.attn = Attention(d_model, n_heads, dropout, max_seq_len, n_kv_heads, qk_norm, value_residual)
         self.norm2 = RMSNorm(d_model)
-        self.mlp = SwiGLU(d_model)
+        self.mlp = MoE(d_model, *moe) if moe else SwiGLU(d_model)  # moe: (n_experts, top_k, hidden_dim)
         self.drop = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor, attn_mask: torch.Tensor | None = None, is_causal: bool = False,

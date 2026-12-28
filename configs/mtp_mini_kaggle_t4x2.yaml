@@ -18,6 +18,9 @@ model:
   n_kv_heads: 2
   qk_norm: false
   value_residual: true          # ResFormer (round 18: -0.06 on v2-B; on in v1's rounds 20-21)
+  moe_experts: 0                # > 0: trunk FFNs are MoE (DeepSeek-V3 routing, bias-only load balance); 0 = dense
+  moe_top_k: 2                  # experts per token
+  moe_hidden: 0                 # expert hidden size; 0 = dense hidden // moe_top_k (the dense FLOPs per token)
   scaled_residual_init: false
   max_seq_len: 1024
   tie_weights: true

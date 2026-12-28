@@ -24,7 +24,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from ..utils.kv_cache import KVCache
-from .blocks import RMSNorm, TransformerBlock
+from .blocks import RMSNorm, SwiGLU, TransformerBlock
 
 
 def causal_step(blocks, x: torch.Tensor, start: int = 0, cache: KVCache | None = None,
@@ -194,12 +194,16 @@ class MTPLM(nn.Module):
                  max_seq_len: int = 1024, tie_weights: bool = True, mtp_depth: int = 0, mtp_lambda: float = 0.3,
                  ce_chunk: int = 2048, qk_norm: bool = False, grad_checkpoint: bool = False,
                  ce_backend: str = "auto", mtp_ce_frac: float = 1.0, scaled_residual_init: bool = False,
-                 mtp_vocab: int = 0, value_residual: bool = False):
+                 mtp_vocab: int = 0, value_residual: bool = False, moe_experts: int = 0, moe_top_k: int = 2,
+                 moe_hidden: int = 0):
         super().__init__()
         self.tok_emb = nn.Embedding(vocab_size, d_model)
-        # value_residual: trunk blocks 1.. mix block 0's values in (learned v_lambda per block); MTP modules don't
+        # value_residual: trunk blocks 1.. mix block 0's values in (learned v_lambda per block); MTP modules don't.
+        # moe_experts > 0: trunk blocks use blocks.MoE (moe_top_k experts per token, hidden moe_hidden; 0 = the dense
+        # hidden // moe_top_k, the dense FLOPs per token); MTP modules stay dense
+        moe = (moe_experts, moe_top_k, moe_hidden) if moe_experts else None
         self.layers = nn.ModuleList(TransformerBlock(d_model, n_heads, 0.0, max_seq_len, n_kv_heads, qk_norm,
-                                                     value_residual and l > 0) for l in range(n_layers))
+                                                     value_residual and l > 0, moe) for l in range(n_layers))
         self.norm = RMSNorm(d_model)
         self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
         _init_weights(self)
@@ -213,7 +217,9 @@ class MTPLM(nn.Module):
             with torch.no_grad():
                 for blk in [*self.layers, *(m.block for m in self.mtp)]:
                     blk.attn.out.weight.mul_((2 * n_layers) ** -0.5)
-                    blk.mlp.w_down.weight.mul_((2 * n_layers) ** -0.5)
+                    for f in blk.mlp.modules():  # the SwiGLU, or each MoE expert
+                        if isinstance(f, SwiGLU):
+                            f.w_down.weight.mul_((2 * n_layers) ** -0.5)
         self.mtp_lambda = mtp_lambda
         self.max_seq_len = max_seq_len
         self.ce_chunk = ce_chunk  # 0 = plain CE (keeps every head's [B*T, V] fp32 logits for backward)

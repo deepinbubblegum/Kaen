@@ -40,7 +40,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .blocks import Attention
+from .blocks import Attention, MoE
 from .mtp import MTPLM, DraftHead, _pick
 
 
@@ -72,6 +72,7 @@ class StaticDecoder:
         self.G = a0.n_heads // a0.n_kv_heads
         self.arS = torch.arange(self.S, device=dev)
         blocks = [*model.layers, *(m.block for m in model.mtp)]
+        assert not any(isinstance(b.mlp, MoE) for b in blocks), "no MoE path here yet: decode MoE models eagerly"
         rope, half = a0.rope, a0.head_dim // 2
         assert all(torch.equal(b.attn.rope.cos, rope.cos) for b in blocks), "one RoPE table for every block"
         # RoPE runs in q / k's dtype there: fp32 after the qk_norm weight (fp32 parameter), else the compute dtype
