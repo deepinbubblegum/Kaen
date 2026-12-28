@@ -1031,6 +1031,30 @@ assert ctl and ctl[2] == "CHECK: this session does not reproduce the earlier run
 assert d24["data"] == {"gpu0": "v2", "gpu1": "v2-d2"} and sorted(d24["sources"]) == ["gpu0", "gpu1"], d24["data"]
 assert d24["bench"] == {} and d24["inputs"] == {}, d24
 
+print("\n================ DEV 2lane, round 26 (dense | MoE 8 experts top 2, both on kaen-data-v2-d2) ================")
+CMDS.clear()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    d26 = phase("DEV", f'DATASETS = {{"v2": "{V2}", "v2-d2": "{V2D2}"}}\n'
+                f'TOKENIZERS = {{"v2": "{TOK_A}", "v2-d2": "{V2D2}/tokenizer.json"}}\nDEV_N = 7161\n'
+                'DEV_CFG = "configs/mtp_mini_kaggle_t4x2.yaml"\nV1 = ["model.mtp_depth=0", "train.seed=1338"]\n'
+                'DEV_GPU0_ARGS = V1\nDEV_GPU1_ARGS = V1 + ["model.moe_experts=8"]\n'
+                'DEV_DATA = {"gpu0": "v2-d2", "gpu1": "v2-d2"}\nDEV_CONTROL = {"gpu0": (0.126, 0.9245)}',
+                base=False)  # round 26's Settings (after round 25)
+print(buf.getvalue())
+c, txt = dict(CMDS), buf.getvalue()
+assert LANES[-2:] == [{"0": ["gpu0", "gpu0_sources"], "1": ["gpu1", "gpu1_sources"]}, {}], LANES[-2:]
+assert all(d26["status"].values()) and len(c) == 4, (sorted(c), d26["status"])
+for n in ("gpu0", "gpu1"):  # one dataset, one tokenizer; only the MoE flag differs
+    assert last(c[n], "data.train_bin") == f"data.train_bin={V2D2}/train.bin", c[n]
+    assert c[f"{n}_sources"][3:7] == ["--sources", V2D2, "--tokenizer", f"{V2D2}/tokenizer.json"], c[f"{n}_sources"]
+assert same(c["gpu1"]) == same(c["gpu0"]) + ["model.moe_experts=8"], (c["gpu0"], c["gpu1"])
+assert "DEV 2lane gpu1: v1 7161 steps | --set model.mtp_depth=0 train.seed=1338 model.moe_experts=8 | kaen-data-v2-d2" in txt
+tab = txt.split("the comparison across tokenizers\n", 1)[1].splitlines()
+assert tab[1].startswith("gpu0 (v2-d2) |") and tab[2].startswith("gpu1 (v2-d2) |") and tab[3].startswith("gpu1 - gpu0  |")
+assert re.search(r"\ncontrol gpu0: val_v2 \d\.\d{4} bits/byte vs 0.9245 .+ s/step vs ~0.126 ", txt), txt
+assert d26["data"] == {"gpu0": "v2-d2", "gpu1": "v2-d2"} and d26["bench"] == {} and d26["inputs"] == {}, d26
+
 print("\n================ DEV 2lane, the Settings defaults (round 25: D2 on kaen-data-v2-d2 | D3b on -v2-d3b) ================")
 CMDS.clear()
 buf = io.StringIO()

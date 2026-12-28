@@ -14,8 +14,13 @@ from test_mtp import V, tiny  # noqa: E402
 from train_ar_baseline import BlockData, evaluate  # noqa: E402
 
 
-def test_sources_split_val_v2_by_the_manifest(tmp_path, monkeypatch):
-    model, L = tiny(0), 17  # seq_len 16 + 1 target
+@pytest.mark.parametrize("moe", [0, 4])
+def test_sources_split_val_v2_by_the_manifest(tmp_path, monkeypatch, moe):
+    """moe: a MoE checkpoint (round 26's lane) evaluates the same way; its routing bias is loaded with it."""
+    model, L = tiny(0, moe_experts=moe), 17  # seq_len 16 + 1 target
+    if moe:
+        for b in model.layers:
+            b.mlp.bias.copy_(torch.tensor([0.5, 0.0, 0.0, -0.5]))
     rng = np.random.default_rng(0)
     seg = {"a": rng.integers(0, V, 40 * L + 3), "b": rng.integers(0, V, 25 * L + 5)}  # row tails: cut per source
     for s, ids in seg.items():
@@ -26,7 +31,7 @@ def test_sources_split_val_v2_by_the_manifest(tmp_path, monkeypatch):
     tc = {"seq_len": L - 1, "batch_size": 7, "seed": 0}
     torch.save({"model": model.state_dict(), "step": 1, "config": {
         "model": {"vocab_size": V, "d_model": 32, "n_layers": 2, "n_heads": 4, "n_kv_heads": 2, "max_seq_len": 256,
-                  "mtp_depth": 0}, "train": tc, "data": {"val_bin": str(tmp_path / "a.bin")}}}, tmp_path / "ckpt.pt")
+                  "mtp_depth": 0, "moe_experts": moe}, "train": tc, "data": {"val_bin": str(tmp_path / "a.bin")}}}, tmp_path / "ckpt.pt")
 
     for extra in (["--sources", str(tmp_path)], []):  # per source | the checkpoint's own val_bin
         monkeypatch.setattr(sys, "argv", ["eval_full_val.py", str(tmp_path / "ckpt.pt"), "--amp-dtype", "fp32",
