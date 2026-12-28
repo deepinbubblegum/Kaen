@@ -18,6 +18,7 @@ import math
 import os
 import unicodedata
 from array import array
+from collections import Counter
 from typing import Iterable, Iterator
 
 import numpy as np
@@ -146,16 +147,21 @@ def log_shares(n: np.ndarray) -> np.ndarray:
 
 
 BYTE_PIECES = [f"<0x{b:02X}>" for b in range(256)]  # byte fallback: ids 10-265 of a unicode_unigram()
+HIGH_BYTES = BYTE_PIECES[128:]  # without <0x00>-<0x7F>: unused when every ASCII character is a piece
 
 
 def unicode_unigram(pieces: list[str], scores, pattern: str = PRETOKENIZE_PATTERN, max_space_run: int | None = None,
-                    word_sep: str | None = None) -> Tokenizer:
-    """A Unigram over whole characters: ids = SPECIAL_TOKENS, BYTE_PIECES (a character no piece covers is encoded as
+                    word_sep: str | None = None, byte_pieces: list[str] = BYTE_PIECES) -> Tokenizer:
+    """A Unigram over whole characters: ids = SPECIAL_TOKENS, byte_pieces (a character no piece covers is encoded as
     its UTF-8 bytes, so nothing is ever <|unk|>), then pieces with their scores. The pre-tokenizer splits as
     pre_tokenizer() without ByteLevel, so a Thai character is one lattice step, not three. Byte pieces score -1e9:
-    the model also matches them against the text, and literal "<0x41>" must stay 6 characters, not become "A"."""
-    vocab = [(t, -1e9) for t in (*SPECIAL_TOKENS, *BYTE_PIECES)] + list(zip(pieces, map(float, scores)))
+    the model also matches them against the text, and literal "<0x41>" must stay 6 characters, not become "A".
+    byte_pieces = HIGH_BYTES: every ASCII character must then be a piece of its own."""
+    vocab = [(t, -1e9) for t in (*SPECIAL_TOKENS, *byte_pieces)] + list(zip(pieces, map(float, scores)))
     assert len({p for p, _ in vocab}) == len(vocab), "a piece is a special token, a byte piece or twice in pieces"
+    no_byte = {chr(int(b[3:5], 16)) for b in set(BYTE_PIECES) - set(byte_pieces)}
+    assert all(int(b[3:5], 16) < 0x80 for b in set(BYTE_PIECES) - set(byte_pieces)) and no_byte <= set(pieces), \
+        f"no byte piece and no piece for {sorted(no_byte - set(pieces))[:5]}: they would be <|unk|>"
     tok = Tokenizer(models.Unigram(vocab, SPECIAL_TOKENS.index("<|unk|>"), byte_fallback=True))
     tok.normalizer = normalizers.NFC()
     tok.pre_tokenizer = pre_tokenizer(pattern, max_space_run, word_sep, byte_level=False)
@@ -175,15 +181,29 @@ def split_score(piece: str, logp: dict[str, float], longest: int) -> float:
     return best[-1]
 
 
+def char_counts(texts: list[str], skip: str = "") -> Counter:
+    """How many times each character occurs in texts (those in skip left out)."""
+    c = Counter()
+    for t in texts:
+        c.update(t)
+    for ch in skip:
+        c.pop(ch, None)
+    return c
+
+
 def unigram_pruned(bpe: Tokenizer, texts: list[str], vocab_size: int, pattern: str = PRETOKENIZE_PATTERN,
                    max_space_run: int | None = None, word_sep: str | None = None, shrink: float = 0.25,
-                   log=print) -> Tokenizer:
+                   log=print, byte_pieces: list[str] = BYTE_PIECES, add_pieces=(), protect: tuple[str, ...] = ()
+                   ) -> Tokenizer:
     """A unicode_unigram() of vocab_size ids, pruned from bpe's tokens that are whole characters (a bigger BPE than
     vocab_size, trained on texts). Each round: Viterbi-encode texts (split at word_sep, as bpe was trained), score
     every piece by its share of the tokens, and drop the pieces whose loss is smallest, at most shrink of them a
     round, as SentencePiece prunes: loss = count x (its score - the best score of the same text cut into other
-    pieces), how much likelihood the texts lose without it. Single characters are never dropped. A last round scores
-    the pieces kept."""
+    pieces), how much likelihood the texts lose without it. bpe's single characters and protect are never dropped.
+    A last round scores the pieces kept.
+    - add_pieces: pieces bpe has no token for that join and compete like the rest (rare characters: one token, not
+      one per UTF-8 byte, a character's split being its bytes at the lowest score of any piece; Thai clusters).
+    - byte_pieces: see unicode_unigram (HIGH_BYTES: no ASCII byte pieces; bpe has every ASCII character)."""
     dec, vocab = byte_decoder(), json.loads(bpe.to_str())["model"]["vocab"]
     pieces = []
     for p, _ in sorted(vocab.items(), key=lambda kv: kv[1])[len(SPECIAL_TOKENS):]:
@@ -191,17 +211,23 @@ def unigram_pruned(bpe: Tokenizer, texts: list[str], vocab_size: int, pattern: s
             pieces.append(bytes(dec[c] for c in p).decode("utf-8"))
         except UnicodeDecodeError:  # part of a character: byte fallback covers it
             pass
-    head, scores = len(SPECIAL_TOKENS) + len(BYTE_PIECES), np.zeros(len(pieces))  # round 0: fewest tokens wins
+    fixed, have = {p for p in pieces if len(p) == 1} | set(protect), set(pieces)
+    new = [p for p in dict.fromkeys(add_pieces) if p not in have]
+    if new:
+        log(f"  {len(new):,} pieces join, e.g. {' '.join(new[:12])}")
+    pieces += new + [p for p in protect if p not in have and p not in new]
+    head, scores = len(SPECIAL_TOKENS) + len(byte_pieces), np.zeros(len(pieces))  # round 0: fewest tokens wins
     while True:
-        n = id_counts(unicode_unigram(pieces, scores, pattern, max_space_run, word_sep), texts)[head:]
+        n = id_counts(unicode_unigram(pieces, scores, pattern, max_space_run, word_sep, byte_pieces), texts)[head:]
         scores = log_shares(n)
         drop = min(head + len(pieces) - vocab_size, max(1, int(shrink * len(pieces))))
         log(f"  {head + len(pieces):,} ids: {int((n == 0).sum()):,} pieces unused" +
             (f", dropping {drop:,}" if drop > 0 else ""))
         if drop <= 0:
-            return unicode_unigram(pieces, scores, pattern, max_space_run)
-        logp, longest = dict(zip(pieces, scores)), max(map(len, pieces))
-        loss = np.array([math.inf if len(p) == 1 else 0.0 if c == 0 else c * (x - split_score(p, logp, longest))
+            return unicode_unigram(pieces, scores, pattern, max_space_run, byte_pieces=byte_pieces)
+        logp, longest, floor = dict(zip(pieces, scores)), max(map(len, pieces)), scores.min()
+        loss = np.array([math.inf if p in fixed else 0.0 if c == 0 else
+                         c * (x - (len(p.encode()) * floor if len(p) == 1 else split_score(p, logp, longest)))
                          for p, c, x in zip(pieces, n, scores)])
         assert np.isfinite(loss).sum() >= drop, "not enough pieces longer than one character to reach vocab_size"
         keep = np.sort(np.argsort(loss, kind="stable")[drop:])

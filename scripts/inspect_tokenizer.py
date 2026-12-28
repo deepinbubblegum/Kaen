@@ -92,6 +92,12 @@ def newmm():
     return lambda run: segment(run, safe_mode=True)
 
 
+def tcc():
+    """PyThaiNLP's Thai Character Clusters, TCC+ (tcc_p: its plain tcc cuts เมื่อ as เมื|่|อ)."""
+    from pythainlp.tokenize.tcc_p import segment
+    return segment
+
+
 def word_starts(text: str, segment) -> set[int]:
     """Char offsets inside the runs of Thai letters of text where segment(run) starts a new word (digits are left
     to the digit rules)."""
@@ -137,10 +143,11 @@ def show(b: bytes) -> str:
                                    f"\\x{ord(c):02x}" if ord(c) < 256 else f"\\u{ord(c):04x}") for c in s)
 
 
-def cut_stats(pieces: list[bytes], starts: set[int] | None = None) -> Counter:
+def cut_stats(pieces: list[bytes], starts: set[int] | None = None, tccs: set[int] | None = None) -> Counter:
     """Over the cuts between tokens: Thai cuts, and those that cut a mark off its consonant, a leading vowel off the
     consonant after it, or a character in two. With starts (word_starts of the text): of the cuts between two Thai
-    letters, those inside a word, and the word starts that are cuts."""
+    letters, those inside a word, and the word starts that are cuts. With tccs (word_starts with tcc()): of the cuts
+    between two Thai letters, those inside a Thai character cluster."""
     c, full, k, ch = Counter(), b"".join(pieces), 0, 0
     for p in pieces[:-1]:
         k += len(p)
@@ -158,9 +165,12 @@ def cut_stats(pieces: list[bytes], starts: set[int] | None = None) -> Counter:
             c["leading vowel cut off"] += 1
         thai = 0x0E00 <= ord(left) < 0x0E80 and 0x0E00 <= ord(right or " ") < 0x0E80
         c["thai cuts"] += thai
-        if thai and starts is not None and not {left, right} & THAI_DIGITS:  # between two Thai letters
+        if thai and (starts is not None or tccs is not None) and not {left, right} & THAI_DIGITS:  # two letters
             c["thai letter cuts"] += 1
-            c["word start kept" if ch in starts else "cut inside a word"] += 1
+            if starts is not None:
+                c["word start kept" if ch in starts else "cut inside a word"] += 1
+            if tccs is not None:
+                c["cut inside a TCC"] += ch not in tccs
     if starts is not None:
         c["word starts"] += len(starts)
     return c
@@ -195,11 +205,11 @@ def vocab_report(name: str, path: str) -> dict:
             "multi_digit": len(digits), "space_runs": spaces}
 
 
-def text_stats(docs: list[list[bytes]], starts: list[set] | None) -> dict:
+def text_stats(docs: list[list[bytes]], starts: list[set] | None, tccs: list[set] | None = None) -> dict:
     """Tokens, B/tok, chars/tok, cut_stats summed over the documents (no cut between two documents), token kinds."""
     c, kinds = Counter(), Counter()
-    for pieces, st in zip(docs, starts or [None] * len(docs)):
-        c.update(cut_stats(pieces, st))
+    for pieces, st, tc in zip(docs, starts or [None] * len(docs), tccs or [None] * len(docs)):
+        c.update(cut_stats(pieces, st, tc))
         kinds.update(kind(p) for p in pieces)
     n = sum(map(len, docs)) or 1
     nbytes = sum(len(p) for d in docs for p in d)
@@ -209,8 +219,9 @@ def text_stats(docs: list[list[bytes]], starts: list[set] | None) -> dict:
 
 def row(name: str, r: dict, words: bool) -> str:
     thai = r.get("thai cuts", 0) or 1
-    inside = r.get("cut inside a word", 0) / (r.get("thai letter cuts", 0) or 1)
-    w = (f", inside a word {inside:.1%} | word starts kept "
+    letters = r.get("thai letter cuts", 0) or 1
+    w = (f", inside a word {r.get('cut inside a word', 0) / letters:.1%}, inside a TCC "
+         f"{r.get('cut inside a TCC', 0) / letters:.1%} | word starts kept "
          f"{r.get('word start kept', 0) / max(r.get('word starts', 0), 1):.1%}") if words else ""
     return (f"  {name:>9} {r['tokens']:9,} tok {r['bytes_per_token']:6.2f} B/tok {r['chars_per_token']:5.2f} ch/tok | "
             f"Thai cuts {r.get('thai cuts', 0):,}: mark off {r.get('mark cut off', 0) / thai:.1%}, "
@@ -245,7 +256,8 @@ def main(argv=None) -> dict:
     ap.add_argument("--compare", nargs="+", metavar="NAME=PATH", help="inspect these tokenizers side by side instead")
     ap.add_argument("--sources", help="a kaen-data-v2 directory: also each source's text from val_v2.bin")
     ap.add_argument("--stat-tokens", type=int, default=0, help="val_v2 tokens per source for the stats (0: all)")
-    ap.add_argument("--newmm", action="store_true", help="count Thai cuts inside a newmm word (pip install pythainlp)")
+    ap.add_argument("--newmm", action="store_true",
+                    help="count Thai cuts inside a newmm word and inside a TCC+ cluster (pip install pythainlp)")
     ap.add_argument("--show", type=int, default=80, help="tokens to print per text and tokenizer")
     ap.add_argument("--json", help="write the numbers here")
     args = ap.parse_args(argv)
@@ -257,13 +269,17 @@ def main(argv=None) -> dict:
     if args.sources:
         docs.update(source_docs(args.sources, Tokenizer.from_file(args.tokenizer), args.stat_tokens))
     docs = {k: [unicodedata.normalize("NFC", d) for d in v] for k, v in docs.items()}  # as each tokenizer sees it
-    starts = {}
+    starts, tccs = {}, {}
     if args.newmm:
         segment, t0 = newmm(), time.perf_counter()
         starts = {k: [word_starts(d, segment) for d in v] for k, v in docs.items()}
         thai_mb = sum(len(r.encode()) for v in docs.values() for d in v for r in THAI_WORDS.findall(d)) / 1e6
         out["newmm"] = {"thai_mb": thai_mb, "s": time.perf_counter() - t0}
-        print(f"\nnewmm word starts: {thai_mb:.2f} MB of Thai runs in {out['newmm']['s']:.1f} s")
+        segment, t0 = tcc(), time.perf_counter()
+        tccs = {k: [word_starts(d, segment) for d in v] for k, v in docs.items()}
+        out["tcc"] = {"s": time.perf_counter() - t0}
+        print(f"\nnewmm word starts: {thai_mb:.2f} MB of Thai runs in {out['newmm']['s']:.1f} s | TCC+ clusters in "
+              f"{out['tcc']['s']:.1f} s")
     toks = {}
     for name, path in paths.items():
         raw, vocab, _ = vocab_bytes(path)
@@ -283,7 +299,7 @@ def main(argv=None) -> dict:
             back = tok.decode_batch(ids, skip_special_tokens=False)
             pieces = [[vocab[i] for i in x if i in vocab] for x in ids]  # no special tokens
             r = out["tokenizers"][name]["texts"][text] = {
-                **text_stats(pieces, starts.get(text)), "encode_s": dt, "mb_per_s": nb / 1e6 / max(dt, 1e-9),
+                **text_stats(pieces, starts.get(text), tccs.get(text)), "encode_s": dt, "mb_per_s": nb / 1e6 / max(dt, 1e-9),
                 "unk": sum(x.count(unk) for x in ids), "bad_docs": sum(a != b for a, b in zip(ds, back))}
             print(row(name, r, bool(starts)))
             first = pieces[0][: args.show]
@@ -310,8 +326,8 @@ def gate(out: dict, cand: str, base: str, ref: str, tolerance: float = 0.005) ->
     """Does cand pass to replace base? From main()'s result with --sources (all of val_v2) and --newmm: no <|unk|>
     and every document decoding back exactly, on every text; at most base's val_v2 tokens x (1 + tolerance), and
     fewer than ref's; on each Thai source of val_v2, cleaner cuts than base: a smaller share of the Thai cuts cutting
-    a mark off, a smaller share of the cuts between Thai letters inside a newmm word, no more cuts inside a
-    character. Returns the verdict and one line per check."""
+    a mark off, a smaller share of the cuts between Thai letters inside a newmm word and inside a TCC+ cluster, no
+    more cuts inside a character. Returns the verdict and one line per check."""
     assert "newmm" in out, "gate needs main(--newmm)"
     t, checks = out["tokenizers"], []
     for what, key in (("<unk> tokens", "unk"), ("documents that do not decode back", "bad_docs")):
@@ -326,7 +342,8 @@ def gate(out: dict, cand: str, base: str, ref: str, tolerance: float = 0.005) ->
     for text in thai:
         c, b = t[cand]["texts"][text], t[base]["texts"][text]
         for what, key, of in (("marks cut off", "mark cut off", "thai cuts"),
-                              ("cuts inside a word", "cut inside a word", "thai letter cuts")):
+                              ("cuts inside a word", "cut inside a word", "thai letter cuts"),
+                              ("cuts inside a TCC", "cut inside a TCC", "thai letter cuts")):
             x, y = (r.get(key, 0) / max(r.get(of, 0), 1) for r in (c, b))
             checks.append((f"{text}: {what} {x:.2%} < {base} {y:.2%}", x < y))
         x, y = (r.get("inside a character", 0) for r in (c, b))

@@ -160,6 +160,39 @@ def test_unigram_pruned_drops_the_pieces_the_text_needs_least_down_to_the_exact_
         tt.unigram_pruned(seed, [text], 390, "c1", 16, tt.WORD_SEP, log=logs.append)
 
 
+def test_unigram_pruned_d3b_no_ascii_bytes_added_pieces_compete_and_protected_pieces_stay():
+    base = tt.WORD_SEP.join(["abcd"] * 100 + ["ab"] * 50 + ["xy"] * 30)
+    seed = tt.train([base], 270, 2, "c1", 16, tt.WORD_SEP, show_progress=False)  # merges ab, abc or cd, abcd, xy
+    text = tt.WORD_SEP.join([base, *["€"] * 40, *["😀"] * 3])  # € (3 bytes) 40 times, 😀 (4 bytes) only 3
+    logs = []
+    kw = dict(log=logs.append, byte_pieces=tt.HIGH_BYTES, add_pieces=["€", "ab", "€"], protect=("  ",))
+    uni = tt.unigram_pruned(seed, [text], 2000, "c1", 16, tt.WORD_SEP, **kw)  # room for every piece
+    v = uni.get_vocab()
+    assert [uni.id_to_token(i) for i in range(138)] == [*tt.SPECIAL_TOKENS, *tt.HIGH_BYTES]  # no <0x00>-<0x7F>
+    assert "€" in v and "😀" not in v and "  " in v and "abcd" in v and all(chr(b) in v for b in range(128))
+    assert any(x.startswith("  1 pieces join") for x in logs)  # ab is a piece already, € once
+    s = "abcd € 😀 <0x41> A"
+    enc = uni.encode(s)
+    assert uni.decode(enc.ids) == s and enc.tokens.count("€") == 1  # one token, not three bytes
+    assert [t for t in enc.tokens if t.startswith("<0x")] == ["<0xF0>", "<0x9F>", "<0x98>", "<0x80>"]  # 😀: bytes
+    # room for two of abcd / the BPE step to it / xy / €: € (40 x its 3 bytes at the lowest score) and abcd stay
+    small = tt.unigram_pruned(seed, [text], 138 + 128 + 1 + 2, "c1", 16, tt.WORD_SEP, **kw)
+    assert small.get_vocab_size() == 269 and {"€", "abcd", "  "} <= set(small.get_vocab()) and "xy" not in small.get_vocab()
+    with pytest.raises(AssertionError, match="would be <|unk|>"):  # no ASCII byte pieces and no piece for "A"
+        tt.unicode_unigram(["b"], [0.0], byte_pieces=tt.HIGH_BYTES)
+
+
+def test_cuts_inside_a_tcc_and_tcc_counts():
+    # กิ|นข้|าว: TCC+ กิ|น|ข้า|ว starts at 2, 3, 6; the cut at 5 (ข้|า) is inside one, the cut at 2 is not
+    c = it.cut_stats([x.encode() for x in ("กิ", "นข้", "าว")], tccs={2, 3, 6})
+    assert c["thai letter cuts"] == 2 and c["cut inside a TCC"] == 1 and "cut inside a word" not in c
+    pytest.importorskip("pythainlp")
+    assert it.tcc()("เมื่อกินข้าว") == ["เมื่อ", "กิ", "น", "ข้า", "ว"]  # TCC+: plain tcc cuts เมื|่|อ
+    assert it.word_starts("ab เมื่อกินข้าว ๑๒", it.tcc()) == {8, 10, 11, 14}
+    texts = ["เมื่อ\x1fกิน ab", "เมื่อ"]  # Thai letter runs only; single characters left out
+    assert tc.tcc_counts(texts) == tc.tcc_counts(texts, workers=2) == {"เมื่อ": 2, "กิ": 1}
+
+
 def test_sample_docs_draws_whole_documents_seeded_and_alike_per_source(tmp_path):
     many = {s: [f"{d} {i}" for i in range(150) for d in ds] for s, ds in DOCS.items()}  # 300 docs a source
     fake_v2(tmp_path, many, val_repeat=1)
@@ -185,9 +218,10 @@ def test_word_separated_marks_thai_letters_only():
 def test_candidates_train_on_one_sample_and_d1_saves_the_c1_pre_tokenizer(tmp_path, monkeypatch):
     fake_v2(tmp_path / "data")
     monkeypatch.setattr(tc, "newmm", lambda: thirds)
+    monkeypatch.setattr(tc, "tcc", lambda: thirds)
     args = ["--data", str(tmp_path / "data"), "--vocab-size", "600", "--workers", "1", "--sample-mb", "1000"]
     out = tc.main([*args, "--out", str(tmp_path / "tok")])
-    assert list(out["candidates"]) == ["B", "C1", "C2", "D1", "D2", "D3"] and out["sample"]["thai"]["docs"] == 2
+    assert list(out["candidates"]) == ["B", "C1", "C2", "D1", "D2", "D3", "D3b"] and out["sample"]["thai"]["docs"] == 2
     assert out["newmm"]["thai_mb"] > 0 and json.load(open(tmp_path / "tok" / "candidates.json")) == out
     pre = {c: json.load(open(tmp_path / "tok" / c / "tokenizer.json", encoding="utf-8"))["pre_tokenizer"]
            for c in out["candidates"]}
@@ -200,6 +234,10 @@ def test_candidates_train_on_one_sample_and_d1_saves_the_c1_pre_tokenizer(tmp_pa
     d3 = json.load(open(tmp_path / "tok" / "D3" / "tokenizer.json", encoding="utf-8"))  # seed 900: BPE stops < 600
     assert d3["model"]["type"] == "Unigram" and d3["model"]["byte_fallback"] and out["candidates"]["D3"]["seed_tokens"]
     assert pre["D3"]["pretokenizers"] == pre["C1"]["pretokenizers"][:-1] and len(d3["model"]["vocab"]) <= 600
+    d3b = json.load(open(tmp_path / "tok" / "D3b" / "tokenizer.json", encoding="utf-8"))
+    vocab = [p for p, _ in d3b["model"]["vocab"]]
+    assert vocab[:138] == [*tt.SPECIAL_TOKENS, *tt.HIGH_BYTES] and "  " in vocab and pre["D3b"] == pre["D3"]
+    assert len(vocab) <= 600
 
     shutil.copytree(tmp_path / "tok", tmp_path / "r1", ignore=shutil.ignore_patterns("D2"))  # round 1: no D2
     again = tc.main([*args, "--out", str(tmp_path / "tok2"), "--candidates", "C1", "D1", "D2",
@@ -258,19 +296,21 @@ def test_inspect_show_control_chars_word_cuts_and_compare(tmp_path, monkeypatch)
 
 
 def test_gate_passes_only_a_candidate_that_loses_nothing_stays_small_and_cuts_thai_cleaner():
-    def tok(n, unk=0, bad=0, off=10, inside=30, chars=5):
+    def tok(n, unk=0, bad=0, off=10, inside=30, chars=5, tcc=8):
         thai = {"unk": unk, "bad_docs": bad, "thai cuts": 100, "mark cut off": off, "thai letter cuts": 100,
-                "cut inside a word": inside, "inside a character": chars}
+                "cut inside a word": inside, "inside a character": chars, "cut inside a TCC": tcc}
         return {"val_v2": {"tokens": n}, "texts": {"python": {"unk": 0, "bad_docs": 0}, "val_v2 thai": thai,
                                                    "val_v2 thai_web": dict(thai)}}
 
     def out(a=1000, **d3):
         return {"newmm": {}, "texts": {"python": {}, "val_v2 thai": {}, "val_v2 thai_web": {}},
                 "tokenizers": {"A": tok(a), "D2": tok(990), "D3": tok(**{"n": 994, "off": 5, "inside": 20,
-                                                                         "chars": 0, **d3})}}
+                                                                         "chars": 0, "tcc": 2, **d3})}}
     ok, lines = it.gate(out(), "D3", "D2", "A")  # 994 <= 990 x 1.005 = 994.95: within the tolerance
-    assert ok and len(lines) == 4 + 2 * 3 and all(line.startswith("ok") for line in lines)
-    for change in ({"n": 995}, {"a": 994}, {"unk": 1}, {"bad": 1}, {"off": 10}, {"inside": 30}, {"chars": 6}):
+    assert ok and len(lines) == 4 + 2 * 4 and all(line.startswith("ok") for line in lines)
+    assert sum("cuts inside a TCC" in line for line in lines) == 2  # one line per Thai source
+    for change in ({"n": 995}, {"a": 994}, {"unk": 1}, {"bad": 1}, {"off": 10}, {"inside": 30}, {"chars": 6},
+                   {"tcc": 8}):
         ok, lines = it.gate(out(**change), "D3", "D2", "A")
         assert not ok and sum(line.startswith("FAIL") for line in lines) >= 1, change
     assert it.gate(out(), "D3", "D2", "A", tolerance=0.001)[0] is False  # 994 > 990.99
@@ -357,21 +397,21 @@ def test_bits_per_byte_from_a_checkpoint_and_from_logged_losses(tmp_path, monkey
 
 
 @pytest.mark.slow  # Python processes that import torch / tokenizers, a newmm process pool: ~10-30 s
-@pytest.mark.parametrize("r2", [True, False], ids=["round-2-attached", "no-round-2"])
-def test_tokenizer_notebook_on_a_fake_kaen_data_v2(tmp_path, r2):
-    """Every code cell of notebooks/kaen_tokenizer_kaggle.ipynb (round 3): this repo as the clone, a fake kaen-data-v2
-    and (r2) a round-2-style output as the inputs; the scripts run for real (newmm included)."""
+@pytest.mark.parametrize("prev", [True, False], ids=["round-3-attached", "no-round-3"])
+def test_tokenizer_notebook_on_a_fake_kaen_data_v2(tmp_path, prev):
+    """Every code cell of notebooks/kaen_tokenizer_kaggle.ipynb (round 4): this repo as the clone, a fake kaen-data-v2
+    and (prev) a round-3-style output as the inputs; the scripts run for real (newmm and TCC+ included)."""
     pytest.importorskip("pythainlp")
     nb = json.load(open(os.path.join(ROOT, "notebooks", "kaen_tokenizer_kaggle.ipynb"), encoding="utf-8"))
     settings, setup, *steps = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
     inp, out, tmp = tmp_path / "input", tmp_path / "out", tmp_path / "tmp"
     data, old = inp / "datasets" / "kaen-data-v2", inp / "notebooks" / "kaen-tokenizer-kaggle" / "tokenizers"
     fake_v2(data, val_repeat=30)
-    if r2:  # round 2's output: D1, D2 on the notebook's sample
+    if prev:  # round 3's output: D1, D2, D3 on the notebook's sample, and its re-encode (not kaen-data-v2)
         tc.main(["--data", str(data), "--out", str(old), "--sample-mb", "400", "--seed", "1338", "--workers", "1",
-                 "--candidates", "D1", "D2"])
+                 "--candidates", "D1", "D2", "D3"])
         rd.main(["--data", str(data), "--tokenizer", str(old / "D2" / "tokenizer.json"), "--out",
-                 str(inp / "datasets" / "kaen-data-v2-old"), "--tmp", str(tmp)])  # a re-encode: not kaen-data-v2
+                 str(inp / "datasets" / "kaen-data-v2-d2"), "--tmp", str(tmp_path / "tmp3")])
     out.mkdir()
     paths = f"{ROOT!r}, {out.as_posix()!r}, {inp.as_posix()!r}, {tmp.as_posix()!r}"
     for a, b in {'"/tmp/Kaen", "/kaggle/working", "/kaggle/input", "/tmp/kaen_reencode"': paths,
@@ -384,21 +424,26 @@ def test_tokenizer_notebook_on_a_fake_kaen_data_v2(tmp_path, r2):
     for src in (settings, setup, *steps):
         exec(src, ns)
     assert os.path.normpath(ns["V2_DIR"]) == os.path.normpath(data)
-    assert ns["R2_DIR"] is None if not r2 else os.path.normpath(ns["R2_DIR"]) == os.path.normpath(old)
+    assert ns["PREV_DIR"] is None if not prev else os.path.normpath(ns["PREV_DIR"]) == os.path.normpath(old)
     cand = json.load(open(out / "tokenizers" / "candidates.json"))
-    assert list(cand["candidates"]) == ["D1", "D2", "D3"]
-    assert [bool(c.get("reused")) for c in cand["candidates"].values()] == [r2, r2, False]
-    for c in ("D1", "D2") if r2 else ():
+    assert list(cand["candidates"]) == ["D1", "D2", "D3", "D3b"]
+    assert [bool(c.get("reused")) for c in cand["candidates"].values()] == [prev, prev, prev, False]
+    for c in ("D1", "D2", "D3") if prev else ():
         assert (out / "tokenizers" / c / "tokenizer.json").read_bytes() == (old / c / "tokenizer.json").read_bytes()
     cmp = json.load(open(out / "tokenizers" / "compare.json", encoding="utf-8"))
-    assert list(cmp["tokenizers"]) == ["A", "D2", "D3"] and "val_v2 thai_web" in cmp["texts"]
+    assert list(cmp["tokenizers"]) == ["A", "D2", "D3", "D3b"] and "val_v2 thai_web" in cmp["texts"] and "tcc" in cmp
     for t in cmp["tokenizers"].values():
         assert t["texts"]["val_v2 thai"]["thai letter cuts"] > 0 and t["val_v2"]["mb_per_s"] > 0
         assert t["val_v2"]["unk"] == t["val_v2"]["bad_docs"] == 0
+    assert all("cut inside a TCC" in t["texts"]["val_v2 thai"] for t in cmp["tokenizers"].values())
     g = json.load(open(out / "tokenizers" / "gate.json"))
-    assert g["winner"] == ns["WINNER"] == ("D3" if g["passed"] else "D2") and g["checks"] == ns["CHECKS"]
+    assert g["winner"] == ns["WINNER"] == ("D3b" if g["passed"] else "D2") and g["checks"] == ns["CHECKS"]
+    assert sum("inside a TCC" in c for c in g["checks"]) == 2 and not tmp.exists()  # the text stayed out of OUT
+    if not g["passed"]:  # nothing re-encoded: kaen-data-v2-d2 exists already
+        assert os.listdir(out) == ["tokenizers"]
+        return
     assert sorted(os.listdir(out)) == ["manifest.json", "tokenizer.json", "tokenizers", "train.bin", "val.bin",
-                                       "val_v2.bin"] and not tmp.exists()  # the text stayed out of the output
-    assert (out / "tokenizer.json").read_bytes() == (out / "tokenizers" / g["winner"] / "tokenizer.json").read_bytes()
+                                       "val_v2.bin"]
+    assert (out / "tokenizer.json").read_bytes() == (out / "tokenizers" / "D3b" / "tokenizer.json").read_bytes()
     m = json.load(open(out / "manifest.json"))
     assert m["reencode"]["tokenizer_sha256"] == rd.sha256(out / "tokenizer.json") and m["train_order"] == list(DOCS)

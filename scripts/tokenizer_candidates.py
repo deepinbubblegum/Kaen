@@ -6,11 +6,15 @@ text. D1 adds PyThaiNLP newmm word boundaries (pip install pythainlp) for traini
 word, and the saved tokenizer.json is the plain C1 pre-tokenizer (pure BPE when encoding, no segmenter). D2 is D1's
 vocabulary as a Unigram model scored on the same word-separated text (train_tokenizer.unigram_from): Viterbi encoding,
 no segmenter either. D3: a BPE seed_ratio x --vocab-size on the word-separated text, pruned down to --vocab-size as a
-Unicode Unigram (train_tokenizer.unigram_pruned): whole characters, byte fallback, no segmenter.
+Unicode Unigram (train_tokenizer.unigram_pruned): whole characters, byte fallback, no segmenter. D3b: D3 without the
+128 ASCII byte pieces (every ASCII character is a piece), "  " kept, and two kinds of pieces joining the pruning:
+the characters seen >= 20 times (a rare character one token, not 3-4 byte pieces) and the Thai character clusters
+(PyThaiNLP TCC+) of 2+ characters seen >= 20 times (fewer cuts inside a cluster).
 
     python scripts/tokenizer_candidates.py --data /kaggle/input/kaen-data-v2 --out tokenizers --sample-mb 400
     python scripts/tokenizer_candidates.py --data DIR --out r2 --candidates C1 D1 D2 --reuse r1   # copy C1, D1
     python scripts/tokenizer_candidates.py --data DIR --out r3 --candidates D1 D2 D3 --reuse r2   # round 3
+    python scripts/tokenizer_candidates.py --data DIR --out r4 --candidates D2 D3 D3b --reuse r3  # round 4
 """
 from __future__ import annotations
 
@@ -21,6 +25,7 @@ import os
 import shutil
 import sys
 import time
+from collections import Counter
 from multiprocessing import Pool
 
 import numpy as np
@@ -28,8 +33,9 @@ from tokenizers import Tokenizer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from inspect_tokenizer import THAI_WORDS, newmm, token_lengths  # noqa: E402
-from train_tokenizer import WORD_SEP, sanity_check, train, unigram_from, unigram_pruned  # noqa: E402
+from inspect_tokenizer import THAI_WORDS, newmm, tcc, token_lengths  # noqa: E402
+from train_tokenizer import (BYTE_PIECES, HIGH_BYTES, WORD_SEP, char_counts, sanity_check, train,  # noqa: E402
+                             unigram_from, unigram_pruned)
 
 CANDIDATES = {
     "B": {"pattern": "v1"},                                           # v1's rules, retrained on the v2 mix
@@ -38,6 +44,8 @@ CANDIDATES = {
     "D1": {"pattern": "c1", "max_space_run": 16, "words": "newmm"},   # C1 + no merge across a newmm Thai word
     "D2": {"pattern": "c1", "max_space_run": 16, "words": "newmm", "unigram_of": "D1"},  # D1's vocab, Viterbi
     "D3": {"pattern": "c1", "max_space_run": 16, "words": "newmm", "seed_ratio": 1.5},  # BPE 1.5x, pruned, Unicode
+    "D3b": {"pattern": "c1", "max_space_run": 16, "words": "newmm", "seed_ratio": 1.5, "ascii_bytes": False,
+            "min_char_count": 20, "min_tcc_count": 20, "protect": ["  "]},  # D3 + the D3b checklist
 }
 
 
@@ -91,6 +99,23 @@ def word_separated(docs: list[str], segment=None, workers: int = 1) -> tuple[lis
     print(f"newmm: {speed['thai_mb']:,.1f} MB of Thai letters, {speed['mb_per_s_per_process']:.2f} MB/s per process, "
           f"{wall:.0f} s on {workers} processes ({speed['mb_per_s']:.2f} MB/s)")
     return out, speed
+
+
+def _tcc_counts(texts: list[str]) -> Counter:
+    """The Thai character clusters (TCC+) of two or more characters in texts' runs of Thai letters, counted."""
+    segment, n = tcc(), Counter()
+    for t in texts:
+        for run in THAI_WORDS.findall(t):
+            n.update(c for c in segment(run) if len(c) > 1)
+    return n
+
+
+def tcc_counts(texts: list[str], workers: int = 1) -> Counter:
+    chunks = [texts[i : i + 2000] for i in range(0, len(texts), 2000)]
+    if workers > 1:
+        with Pool(workers) as pool:
+            return sum(pool.map(_tcc_counts, chunks), Counter())
+    return sum(map(_tcc_counts, chunks), Counter())
 
 
 def main(argv=None) -> dict:
@@ -149,7 +174,16 @@ def main(argv=None) -> dict:
                          spec.get("max_space_run"), WORD_SEP, show_progress=False)
             print(f"\n{name}: seed BPE {seed.get_vocab_size():,} tokens in {time.perf_counter() - t0:.0f} s; pruning:")
             out["candidates"][name] = {"seed_tokens": seed.get_vocab_size()}
-            tok = unigram_pruned(seed, seps, args.vocab_size, spec["pattern"], spec.get("max_space_run"), WORD_SEP)
+            add = []
+            if spec.get("min_char_count"):  # rare characters: one token, not 2-4 byte pieces
+                add += [c for c, k in char_counts(seps, WORD_SEP).most_common() if k >= spec["min_char_count"]]
+            if spec.get("min_tcc_count"):  # Thai clusters: pieces that cut inside none
+                t0 = time.perf_counter()
+                add += [c for c, k in tcc_counts(seps, args.workers).most_common() if k >= spec["min_tcc_count"]]
+                print(f"  TCC+ clusters counted in {time.perf_counter() - t0:.0f} s")
+            tok = unigram_pruned(seed, seps, args.vocab_size, spec["pattern"], spec.get("max_space_run"), WORD_SEP,
+                                 byte_pieces=BYTE_PIECES if spec.get("ascii_bytes", True) else HIGH_BYTES,
+                                 add_pieces=add, protect=tuple(spec.get("protect", ())))
         else:
             tok = train(seps if spec.get("words") else docs, args.vocab_size, args.min_frequency, spec["pattern"],
                         spec.get("max_space_run"), WORD_SEP if spec.get("words") else None, show_progress=False)
