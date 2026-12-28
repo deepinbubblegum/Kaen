@@ -72,40 +72,47 @@ class MoE(nn.Module):
     routing: sigmoid affinities; the chosen ones, renormalized, weight the experts' outputs). Load balance without an
     aux loss: a per-expert `bias` steers only the choice, and update_bias() (after each optimizer step) moves it
     toward the experts that got fewer tokens. hidden_dim 0 = the dense hidden // top_k: a token then costs the dense
-    SwiGLU's FLOPs while the layer holds n_experts / top_k times its weights."""
+    SwiGLU's FLOPs while the layer holds n_experts / top_k times its weights.
+    The experts' weights are stacked [n_experts, out, in] (Muon orthogonalizes each expert's matrix on its own). The
+    (token, expert) pairs are sorted by expert and each expert runs on its contiguous slice: no token is dropped and
+    nothing is padded (a batch's topic skews its loads: padding every expert to the busiest one's rows, as one bmm
+    would, cost ~2.5x the expert FLOPs on 22M runs); one host sync per layer reads the slice sizes."""
 
     def __init__(self, dim: int, n_experts: int, top_k: int = 2, hidden_dim: int = 0):
         super().__init__()
         assert 2 <= top_k <= n_experts, "top_k >= 2 (one expert's renormalized weight is 1: no router gradient)"
-        self.top_k = top_k
+        self.n_experts, self.top_k = n_experts, top_k
+        h = hidden_dim or swiglu_hidden(dim) // top_k
         self.router = nn.Linear(dim, n_experts, bias=False)
-        self.experts = nn.ModuleList(SwiGLU(dim, hidden_dim or swiglu_hidden(dim) // top_k) for _ in range(n_experts))
+        self.w_gate = nn.Parameter(torch.randn(n_experts, h, dim) * 0.02)  # nn.Linear's [out, in], per expert
+        self.w_up = nn.Parameter(torch.randn(n_experts, h, dim) * 0.02)
+        self.w_down = nn.Parameter(torch.randn(n_experts, dim, h) * 0.02)
         self.register_buffer("bias", torch.zeros(n_experts))  # in checkpoints: the routing depends on it
         self.register_buffer("load", torch.zeros(n_experts), persistent=False)  # tokens per expert since update_bias
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         flat = x.reshape(-1, x.shape[-1])
+        E, k = self.n_experts, self.top_k
         s = torch.sigmoid(self.router(flat).float())  # [N, E]
-        idx = (s + self.bias).topk(self.top_k, dim=-1).indices  # [N, k]
+        idx = (s + self.bias).topk(k, dim=-1).indices  # [N, k]
         w = s.gather(1, idx)
         w = (w / w.sum(-1, keepdim=True)).flatten()
-        e = idx.flatten()
-        order = e.argsort(stable=True)  # (token, slot) pairs grouped by expert
-        counts = torch.bincount(e, minlength=len(self.experts))
+        e = idx.flatten()  # (token, slot) pairs, token by token
+        counts = torch.bincount(e, minlength=E)
         if self.training:
             self.load += counts
-        n = counts.tolist()  # one host sync per layer
-        out = torch.zeros_like(flat)
-        # an expert with no tokens still runs (on 0 rows): every weight gets a gradient, as DDP expects
-        for expert, o in zip(self.experts, order.split(n)):
-            t = o // self.top_k
-            out.index_add_(0, t, (expert(flat[t]) * w[o, None]).to(out.dtype))
-        return out.view(x.shape)
+        order = e.argsort(stable=True)  # pairs grouped by expert
+        xs = flat[order // k].split(counts.tolist())  # the one host sync; an expert with 0 rows still runs (DDP)
+        # unbind: one stack of the experts' grads in backward (indexing w[i] would add a full-size zero tensor each)
+        ys = torch.cat([F.linear(F.silu(F.linear(xi, g)) * F.linear(xi, u), d) for xi, g, u, d in
+                        zip(xs, self.w_gate.unbind(0), self.w_up.unbind(0), self.w_down.unbind(0))])
+        y = ys.new_empty(ys.shape).index_copy(0, order, ys)  # back to (token, slot) order
+        return (y * w[:, None]).view(-1, k, flat.shape[-1]).sum(1).view(x.shape)
 
     def idle_params(self) -> int:
         """Expert weights a token does not run through: (n_experts - top_k) of the n_experts."""
-        E = len(self.experts)
-        return sum(p.numel() for p in self.experts.parameters()) * (E - self.top_k) // E
+        n = self.w_gate.numel() + self.w_up.numel() + self.w_down.numel()
+        return n * (self.n_experts - self.top_k) // self.n_experts
 
     @torch.no_grad()
     def update_bias(self, rate: float = 1e-3) -> None:

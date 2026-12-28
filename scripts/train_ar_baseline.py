@@ -315,7 +315,7 @@ def main():
     print(f"[model] {kind} {n_params / 1e6:.2f}M params" + (f" ({train_n / 1e6:.2f}M trained: trunk frozen)"
                                                               if train_n < n_params else "")
           + (f", {(n_params - sum(m.idle_params() for m in moes)) / 1e6:.2f}M per token (MoE: "
-             f"{len(moes[0].experts)} experts, top {moes[0].top_k})" if moes else "")
+             f"{moes[0].n_experts} experts, top {moes[0].top_k})" if moes else "")
           + f" | device={device} x {world} rank(s) | amp={amp_desc}")
     K = mc.get("mtp_vocab", 0) or tc.get("eval_vocab", 0)
     assert not (mc.get("mtp_vocab") and tc.get("eval_vocab")) or mc["mtp_vocab"] == tc["eval_vocab"], \

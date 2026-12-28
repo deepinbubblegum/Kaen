@@ -7,8 +7,11 @@ import sys
 import pytest
 import torch
 
+import torch.nn.functional as F
+
 from kaen.models.blocks import MoE, SwiGLU, swiglu_hidden
 from kaen.models.mtp_graph import StaticDecoder
+from kaen.utils.muon import Muon
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import scoreboard as sb  # noqa: E402
@@ -16,6 +19,11 @@ from test_mtp import V, _train, needs_cuda, tiny  # noqa: E402
 from train_ar_baseline import make_optimizer  # noqa: E402
 
 TC = {"weight_decay": 0.1, "lr": 1e-2, "betas": [0.9, 0.95], "fused_adamw": False, "muon_ns_dtype": "fp32"}
+
+
+def expert(m, e, x):
+    """Expert e of MoE m on x: a SwiGLU with the e-th of the stacked weights."""
+    return m.w_down[e] @ (F.silu(m.w_gate[e] @ x) * (m.w_up[e] @ x))
 
 
 def moe(dim=16, E=4, k=2, bias=None):
@@ -38,7 +46,7 @@ def test_matches_a_per_token_reference():
             s = torch.sigmoid(m.router(x[i, j]))
             top = (s + m.bias).topk(2).indices
             for e in top:
-                ref[i, j] += s[e] / s[top].sum() * m.experts[e](x[i, j])
+                ref[i, j] += s[e] / s[top].sum() * expert(m, e, x[i, j])
     torch.testing.assert_close(out, ref)
     plain = moe()  # same seed, same weights, bias 0: another choice of experts somewhere
     assert not torch.allclose(plain(x), out)
@@ -49,8 +57,8 @@ def test_default_hidden_keeps_the_dense_flops_per_token():
     weights; idle_params is the rest, (E - k) / E of the experts."""
     m = MoE(384, 8, 2)
     dense = sum(p.numel() for p in SwiGLU(384).parameters())
-    assert swiglu_hidden(384) == 1024 and all(e.w_up.out_features == 512 for e in m.experts)
-    experts = sum(p.numel() for p in m.experts.parameters())
+    assert swiglu_hidden(384) == 1024 and m.w_up.shape == (8, 512, 384) and m.w_down.shape == (8, 384, 512)
+    experts = m.w_gate.numel() + m.w_up.numel() + m.w_down.numel()
     assert experts == 4 * dense and m.idle_params() == experts * 6 // 8 == 3 * dense
 
 
@@ -60,8 +68,8 @@ def test_every_expert_gets_a_gradient_even_with_no_tokens():
     m = moe(bias=[10.0, 10.0, 0.0, 0.0])
     m(torch.randn(3, 4, 16)).square().sum().backward()
     assert all(p.grad is not None for p in m.parameters())
-    assert all(p.grad.abs().sum() == 0 for e in m.experts[2:] for p in e.parameters())
-    assert all(p.grad.abs().sum() > 0 for e in m.experts[:2] for p in e.parameters())
+    stacked = (m.w_gate, m.w_up, m.w_down)
+    assert all(p.grad[2:].abs().sum() == 0 and p.grad[e].abs().sum() > 0 for p in stacked for e in (0, 1))
     assert m.router.weight.grad.abs().sum() > 0
 
 
@@ -103,9 +111,9 @@ def test_mtplm_moe_trunk_dense_mtp_heads_and_checkpointing():
 
 def test_scaled_residual_init_scales_every_expert():
     plain, scaled = tiny(0, moe_experts=4), tiny(0, moe_experts=4, scaled_residual_init=True)
-    for a, b in zip(plain.layers[0].mlp.experts, scaled.layers[0].mlp.experts):
-        torch.testing.assert_close(b.w_down.weight, a.w_down.weight * 4 ** -0.5)
-        torch.testing.assert_close(b.w_up.weight, a.w_up.weight)
+    a, b = plain.layers[0].mlp, scaled.layers[0].mlp
+    torch.testing.assert_close(b.w_down, a.w_down * 4 ** -0.5)
+    torch.testing.assert_close(b.w_up, a.w_up)
 
 
 def test_experts_and_router_on_muon_bias_not_a_parameter():
@@ -115,6 +123,21 @@ def test_experts_and_router_on_muon_bias_not_a_parameter():
     blk = model.layers[0].mlp
     assert {id(p) for p in blk.parameters()} <= on_muon
     assert all(b is not blk.bias for b in model.parameters())
+
+
+def test_muon_steps_each_stacked_expert_as_its_own_matrix():
+    """A 3D [E, rows, cols] weight on Muon gets exactly the update of E separate 2D weights with the same grads."""
+    torch.manual_seed(0)
+    w3 = torch.nn.Parameter(torch.randn(3, 8, 5))
+    w0, w2 = w3.detach().clone(), [torch.nn.Parameter(w3.detach()[i].clone()) for i in range(3)]
+    g = torch.randn(3, 8, 5)
+    w3.grad = g.clone()
+    for i, p in enumerate(w2):
+        p.grad = g[i].clone()
+    for ps in ([w3], w2):
+        Muon(ps, lr=0.02, ns_dtype=torch.float32).step()
+    torch.testing.assert_close(w3.detach(), torch.stack([p.detach() for p in w2]))
+    assert not torch.allclose(w3.detach(), w0)  # it moved
 
 
 def test_scoreboard_counts_only_the_routed_experts():

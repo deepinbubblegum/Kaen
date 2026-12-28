@@ -9,6 +9,7 @@ lr and weight decay carry over), with two changes:
   gradient's scale (|G|_F^2) overflows or underflows fp16, while the normalized matrix (|X|_F = 1) fits it.
 - Newton-Schulz batched over the matrices of one shape: one chain of baddbmm per shape, not per matrix. torch's
   Muon has no foreach path, and at 22M params the 80 small matrices make the step launch-bound.
+- A 3D weight [n, rows, cols] (blocks.MoE's stacked experts) is n matrices, each orthogonalized and scaled on its own.
 """
 from __future__ import annotations
 
@@ -46,7 +47,7 @@ class Muon(torch.optim.Optimizer):
         super().__init__(params, {"lr": lr, "weight_decay": weight_decay, "momentum": momentum,
                                   "nesterov": nesterov, "ns_steps": ns_steps})
         ps = [p for g in self.param_groups for p in g["params"]]
-        assert all(p.ndim == 2 for p in ps), "Muon takes 2D weights only (embeddings and norms belong on AdamW)"
+        assert all(p.ndim in (2, 3) for p in ps), "Muon takes 2D (or stacked 3D) weights (embeddings and norms: AdamW)"
         self.ns_dtype = ns_dtype or ns_dtype_for(ps[0].device)
 
     @torch.no_grad()
@@ -66,5 +67,6 @@ class Muon(torch.optim.Optimizer):
                 by_shape.setdefault(p.shape, []).append((p, u))
             for shape, pu in by_shape.items():
                 pp, uu = zip(*pu)
-                o = newton_schulz(torch.stack(uu), group["ns_steps"], self.ns_dtype).to(pp[0].dtype)
-                torch._foreach_add_(list(pp), list(o.unbind()), alpha=-lr * 0.2 * math.sqrt(max(shape)))
+                g = torch.stack(uu)
+                o = newton_schulz(g.flatten(0, -3), group["ns_steps"], self.ns_dtype).view(g.shape).to(pp[0].dtype)
+                torch._foreach_add_(list(pp), list(o.unbind()), alpha=-lr * 0.2 * math.sqrt(max(shape[-2:])))

@@ -24,7 +24,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from ..utils.kv_cache import KVCache
-from .blocks import RMSNorm, SwiGLU, TransformerBlock
+from .blocks import RMSNorm, TransformerBlock
 
 
 def causal_step(blocks, x: torch.Tensor, start: int = 0, cache: KVCache | None = None,
@@ -217,9 +217,8 @@ class MTPLM(nn.Module):
             with torch.no_grad():
                 for blk in [*self.layers, *(m.block for m in self.mtp)]:
                     blk.attn.out.weight.mul_((2 * n_layers) ** -0.5)
-                    for f in blk.mlp.modules():  # the SwiGLU, or each MoE expert
-                        if isinstance(f, SwiGLU):
-                            f.w_down.weight.mul_((2 * n_layers) ** -0.5)
+                    d = blk.mlp.w_down  # the SwiGLU's nn.Linear, or MoE's stacked experts
+                    (d.weight if isinstance(d, nn.Linear) else d).mul_((2 * n_layers) ** -0.5)
         self.mtp_lambda = mtp_lambda
         self.max_seq_len = max_seq_len
         self.ce_chunk = ce_chunk  # 0 = plain CE (keeps every head's [B*T, V] fp32 logits for backward)
