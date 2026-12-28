@@ -40,3 +40,6 @@ def test_sources_split_val_v2_by_the_manifest(tmp_path, monkeypatch):
             ref = evaluate(model, data, tc, lambda: torch.autocast("cpu", enabled=False))
             assert r["rows"] == len(data.blocks) == (25 if name == "b" else 40)
             assert r["val/loss"] == pytest.approx(ref["val/loss"], rel=1e-6) and r["val/acc"] == pytest.approx(ref["val/acc"])
+            if extra:  # every token of the source counts in its text bytes, rows' first tokens and tails too
+                lens = eval_full_val.token_lengths(os.path.join(eval_full_val.ROOT, "tokenizer", "tokenizer.json"))
+                assert r["text_bytes"] == sum(lens[i] for i in seg[name]) > r["bytes"] > 0, r

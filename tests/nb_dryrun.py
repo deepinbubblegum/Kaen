@@ -3,7 +3,7 @@ the trainer's and the bench's formats (tests/test_notebook.py checks the parser 
 
     python tests/nb_dryrun.py notebooks/kaen_mtp_kaggle.ipynb   # prints DRY RUN OK; tests/test_notebook.py runs it
 """
-import contextlib, glob, io, json, os, re, sys, tempfile, time
+import contextlib, glob, io, json, math, os, re, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
@@ -118,8 +118,14 @@ def fake_run(cmd, log, gpus="0", timeout=900):
     lines = []
     CMDS.append((name, cmd))
     if any("eval_full_val.py" in c for c in cmd):  # --sources: {ckpt: {source: metrics}}, as the script writes it
-        json.dump({cmd[2]: {s: {"rows": 4000 + 100 * i, "val/loss": 3.9 + i / 10, "val/acc": 0.3 + i / 100}
-                            for i, s in enumerate(("english", "python", "thai", "thai_web"))}}, open(arg(cmd, "--json")[0], "w"))
+        d2 = "d2" in arg(cmd, "--tokenizer")[0]  # round 24's other tokenizer: other rows, losses and bytes per token
+        by = {}
+        for i, s in enumerate(("english", "python", "thai", "thai_web")):
+            rows, loss, text = 4000 + 100 * i - 50 * d2, 3.9 + i / 10 + 0.05 * d2, 10_000_000 + 1000 * i  # one text
+            t, nb = rows * 256, 9_960_000 + 1000 * i - 100 * d2
+            by[s] = {"rows": rows, "val/loss": loss, "val/acc": 0.3 + i / 100, "targets": t, "bytes": nb,
+                     "val/bpb": loss * t / (nb * math.log(2)), "text_bytes": text}
+        json.dump({cmd[2]: by}, open(arg(cmd, "--json")[0], "w"))
         open(log, "w").write("ok\n")
         return True
     if "--json" in cmd:
@@ -212,7 +218,8 @@ class FakeSubprocess:  # pip / version probe of P2s: never touch this machine's 
 
 # DEV sections written for older Settings defaults run on round 14's (the last ones they all passed on), then their own
 DEV_OFF = ('DEV_FP32 = DEV_PROFILE = []\nDEV_XBENCH = {}\nDEV_EQTIME = {}\n'  # round 19-21's lane extras, v1 and round
-           'DEV_CFG = "configs/mtp_v2b_kaggle_t4x2.yaml"\nDEV_FROM_STEP = 4500\n')  # 20's 7161-step input: off before them
+           'DEV_CFG = "configs/mtp_v2b_kaggle_t4x2.yaml"\nDEV_FROM_STEP = 4500\n'  # 20's 7161-step input: off before them
+           'DEV_DATA = {}\nDEV_CONTROL = {}\n')  # round 24's: one dataset, no control lane before it
 DEV_BASE = DEV_OFF + ('DEV_N = DEV_FROM_STEP = 4500\nAR_ARGS = ["model.mtp_depth=0", "train.eval_every=500", "train.seed=1338"]\n'
             'DEV_GPU0_ARGS = AR_ARGS + ["train.max_steps=5000"]\n'
             'DEV_GPU1_ARGS = AR_ARGS + ["train.optimizer=muon", "train.muon_ns_dtype=fp16"]\nDEV_PROFILE = DEV_PROFILE_FP32 = []\n')
@@ -227,7 +234,8 @@ def phase(name, extra="", base=True):  # DEV, base: True = DEV_BASE (round 14), 
          "threading, time\nT_START = time.time()\n", ns)
     ns.update(OUT=OUT, CKPT=f"{OUT}/checkpoints/{name}", LOGS=f"{OUT}/logs/{name}", COMMIT="abc1234",
               TRAIN_BIN="/x/train.bin", VAL_BIN="/x/val.bin", OUT_DTYPE=True, rows=39_181_517 // 257)  # rows: the setup's
-    ns.setdefault("V2_DIR", None)  # the setup's: kaen-data-v2's directory (a section may set it), else None
+    ns.setdefault("DATASETS", {ns["DATA"]: "/x"})  # the setup's: dataset -> directory (with a manifest.json: val_v2.bin by
+    ns.setdefault("TOKENIZERS", {k: "/repo/tokenizer/tokenizer.json" for k in ns["DATASETS"]})  # source), its tokenizer
     exec(helpers, ns)
     lanes = ns["lanes"]
     ns["lanes"] = lambda plan, **kw: LANES.append({g: [j[0] for j in js] for g, js in plan.items()}) or lanes(plan, **kw)
@@ -916,11 +924,15 @@ assert "\nvs @" not in txt and "AR by step" not in txt and "equal time" not in t
 assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
 
 print("\n================ DEV 2lane, round 22 (v1 recipe on kaen-data-v2, 7161 | 28644) ================")
-V2 = f"{OUT}/kaen-data-v2"  # the setup's V2_DIR: manifest.json there (the fake per-source eval reads nothing)
+V2, V2D2 = f"{OUT}/kaen-data-v2", f"{OUT}/kaen-data-v2-d2"  # manifest.json there: val_v2.bin by source (the fake
+for d in (V2, V2D2):                                          # per-source eval reads nothing)
+    os.makedirs(d)
+    open(f"{d}/manifest.json", "w").write("{}")
+TOK_A = "/repo/tokenizer/tokenizer.json"
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    d22 = phase("DEV", f'V2_DIR = "{V2}"\nDEV_N = 7161\nDEV_CFG = "configs/mtp_mini_kaggle_t4x2.yaml"\n'
+    d22 = phase("DEV", f'DATASETS = {{"v2": "{V2}"}}\nDEV_N = 7161\nDEV_CFG = "configs/mtp_mini_kaggle_t4x2.yaml"\n'
                 'V1 = ["model.mtp_depth=0", "train.seed=1338"]\nDEV_GPU0_ARGS = V1\nDEV_GPU1_ARGS = V1 + ["train.max_steps=28644"]',
                 base=False)  # round 22's Settings, no input
 print(buf.getvalue())
@@ -937,7 +949,7 @@ for n, steps in (("gpu0", 7161), ("gpu1", 28644)):  # one recipe, one seed: only
                    for x in c[n]), c[n]
     assert sorted(map(int, d22["runs"][n]["evals"])) == [*range(1500, steps, 1500), steps], d22["runs"][n]["evals"]
     assert c[f"{n}_sources"][1:] == ["scripts/eval_full_val.py", f"{OUT}/checkpoints/DEV/{n}/ckpt.pt", "--sources", V2,
-                                     "--json", f"{OUT}/logs/DEV/{n}_sources.json"], c[f"{n}_sources"]
+                                     "--tokenizer", TOK_A, "--json", f"{OUT}/logs/DEV/{n}_sources.json"], c[f"{n}_sources"]
     assert f"DEV 2lane {n}: v1 {steps} steps | --set model.mtp_depth=0 train.seed=1338" in txt, txt
 assert "==== DEV 2lane | v1 7161 / 28644 steps | full val" in txt, txt
 # the lanes are one run until GPU0 decays (from 5730): gpu1 - gpu0 at 1500 / 3000 / 4500 only
@@ -945,16 +957,18 @@ assert "gpu1 - AR by step: 1500 " in txt and "(to 4500: past it one lane decays"
 src = txt.split("val_v2.bin by source (main head, final checkpoint): loss / acc\n", 1)[1].splitlines()
 assert src[0].split() == ["run", "|", "english", "|", "python", "|", "thai", "|", "thai_web"], src[0]
 assert src[1] == "gpu0  |   3.9000 / 0.300 |   4.0000 / 0.310 |   4.1000 / 0.320 |   4.2000 / 0.330", src[1]
-assert src[2].startswith("gpu1  |") and src[3] == "rows  |            4,000 |            4,100 |            4,200 |            4,300"
+assert src[2].startswith("gpu1  |") and src[3] == "", src  # rows: in the bytes table
 assert sorted(d22["sources"]) == ["gpu0", "gpu1"] and d22["sources"]["gpu1"]["thai_web"]["val/loss"] == 4.2, d22["sources"]
 assert d22["bench"] == {} and d22["inputs"] == {} and "input @" not in txt and "\nvs @" not in txt, txt
 assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
 
-print("\n================ DEV 2lane, the Settings defaults (round 23: kaen-data-v2 with and without thai_web) ================")
+print("\n================ DEV 2lane, round 23 (kaen-data-v2 with and without thai_web) ================")
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    d23 = phase("DEV", f'V2_DIR = "{V2}"', base=None)  # the Settings as they are, no input
+    d23 = phase("DEV", f'DATASETS = {{"v2": "{V2}"}}\nDEV_N = 7161\nDEV_CFG = "configs/mtp_mini_kaggle_t4x2.yaml"\n'
+                'V1 = ["model.mtp_depth=0", "train.seed=1338"]\nDEV_GPU0_ARGS = V1\n'
+                'DEV_GPU1_ARGS = V1 + ["data.train_sources=[english,python,thai]"]', base=False)  # round 23's, no input
 print(buf.getvalue())
 c, txt = dict(CMDS), buf.getvalue()
 assert LANES[-2:] == [{"0": ["gpu0", "gpu0_sources"], "1": ["gpu1", "gpu1_sources"]}, {}], LANES[-2:]
@@ -964,7 +978,7 @@ for n in ("gpu0", "gpu1"):  # one recipe, one seed, one length: only gpu1's sour
     assert last(c[n], "train.seed") == "train.seed=1338" and last(c[n], "model.mtp_depth") == "model.mtp_depth=0", c[n]
     assert sorted(map(int, d23["runs"][n]["evals"])) == [1500, 3000, 4500, 6000, 7161], d23["runs"][n]["evals"]
     assert c[f"{n}_sources"][1:] == ["scripts/eval_full_val.py", f"{OUT}/checkpoints/DEV/{n}/ckpt.pt", "--sources", V2,
-                                     "--json", f"{OUT}/logs/DEV/{n}_sources.json"], c[f"{n}_sources"]
+                                     "--tokenizer", TOK_A, "--json", f"{OUT}/logs/DEV/{n}_sources.json"], c[f"{n}_sources"]
 assert not any(x.startswith("data.train_sources") for x in c["gpu0"]), c["gpu0"]  # round 22's GPU0: every source
 assert [x for x in c["gpu1"] if x.startswith("data.train_sources")] == ["data.train_sources=[english,python,thai]"], c["gpu1"]
 assert "DEV 2lane gpu1: v1 7161 steps | --set model.mtp_depth=0 train.seed=1338 data.train_sources=[english,python,thai]" in txt
@@ -972,4 +986,44 @@ assert "val_v2.bin by source (main head, final checkpoint): loss / acc" in txt, 
 assert "gpu1 - AR by step: 1500 " in txt and " | 7161 " in txt and "(to " not in txt, txt  # one length: every eval
 assert d23["bench"] == {} and d23["inputs"] == {} and sorted(d23["sources"]) == ["gpu0", "gpu1"], d23
 assert all(json.load(open(f)) == ["config", "model", "step"] for f in glob.glob(f"{OUT}/checkpoints/DEV/*/ckpt.pt"))
+print("\n================ DEV 2lane, the Settings defaults (round 24: tokenizer A on kaen-data-v2 | D2 on -v2-d2) ================")
+CMDS.clear()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    d24 = phase("DEV", f'DATASETS = {{"v2": "{V2}", "v2-d2": "{V2D2}"}}\n'
+                f'TOKENIZERS = {{"v2": "{TOK_A}", "v2-d2": "{V2D2}/tokenizer.json"}}', base=None)  # the Settings as they are
+print(buf.getvalue())
+c, txt = dict(CMDS), buf.getvalue()
+assert LANES[-2:] == [{"0": ["gpu0", "gpu0_sources"], "1": ["gpu1", "gpu1_sources"]}, {}], LANES[-2:]
+assert all(d24["status"].values()) and len(c) == 4, (sorted(c), d24["status"])
+for n, d, tok in (("gpu0", "/x", TOK_A), ("gpu1", V2D2, f"{V2D2}/tokenizer.json")):  # each lane: its data and tokenizer
+    assert last(c[n], "data.train_bin") == f"data.train_bin={d}/train.bin" and last(c[n], "data.val_bin") == f"data.val_bin={d}/val.bin"
+    assert last(c[n], "train.max_steps") == "train.max_steps=7161" and last(c[n], "train.seed") == "train.seed=1338", c[n]
+    assert c[f"{n}_sources"][1:] == ["scripts/eval_full_val.py", f"{OUT}/checkpoints/DEV/{n}/ckpt.pt", "--sources",
+                                     V2 if n == "gpu0" else V2D2, "--tokenizer", tok, "--json",
+                                     f"{OUT}/logs/DEV/{n}_sources.json"], c[f"{n}_sources"]
+same = lambda cmd: [x for x in cmd if not x.startswith(("data.train_bin=", "data.val_bin=", "train.out_dir="))]
+assert same(c["gpu0"]) == same(c["gpu1"]), (c["gpu0"], c["gpu1"])  # one recipe: only the data differs
+assert f"DEV 2lane gpu1: v1 7161 steps | --set model.mtp_depth=0 train.seed=1338 | kaen-data-v2-d2: {V2D2}" in txt, txt
+assert "gpu1: losses per token of kaen-data-v2-d2's tokenizer: not comparable" in txt and "AR by step" not in txt, txt
+assert re.search(r"\ngpu1  \|   \d\.\d{4} \| -       \|", txt), txt  # no per-token gap across tokenizers
+assert "loss / acc per token of each lane's tokenizer\nrun          |" in txt, txt
+tab = txt.split("the comparison across tokenizers\n", 1)[1].splitlines()
+assert tab[0].split() == ["run", "|", "english", "|", "python", "|", "thai", "|", "thai_web", "|", "all", "|", "tokenizer"]
+assert tab[1].startswith("gpu0         |") and tab[1].endswith(f"| {TOK_A}"), tab[1]
+assert tab[2].startswith("gpu1 (v2-d2) |") and tab[2].endswith(f"| {V2D2}/tokenizer.json"), tab[2]
+cols = [[float(x) for x in t.split("|")[1:6]] for t in tab[1:4]]
+assert tab[3].startswith("gpu1 - gpu0  |") and all(abs(c2 - (c1 - c0)) < 2e-4 for c0, c1, c2 in zip(*cols)), tab[:4]
+b = d24["bpb"]
+for n in ("gpu0", "gpu1"):  # "all": loss x targets / (bytes x ln 2) over the 4 sources
+    r = d24["sources"][n]
+    assert abs(b[n]["all"] - sum(x["val/loss"] * x["targets"] for x in r.values())
+               / (sum(x["bytes"] for x in r.values()) * math.log(2))) < 1e-12, b[n]
+assert "  english  gpu0         |   10,000,000 |    9,960,000 (99.60%) |  9.727 |  4,000" in txt, txt
+assert "  english  gpu1 (v2-d2) |   10,000,000 |    9,959,900 (99.60%) |  9.850 |  3,950" in txt, txt
+assert "text bytes: the same in every lane, source by source: one text" in txt, txt
+ctl = re.search(r"\ncontrol gpu0: val_v2 (\d\.\d{4}) bits/byte vs 0.9480 \(.+\) \| 0.119 s/step vs ~0.123 \(-3.3%\) -> (.+)\n", txt)
+assert ctl and ctl[2] == "CHECK: this session does not reproduce the earlier runs" and abs(float(ctl[1]) - 0.948) > 0.003, txt
+assert d24["data"] == {"gpu0": "v2", "gpu1": "v2-d2"} and sorted(d24["sources"]) == ["gpu0", "gpu1"], d24["data"]
+assert d24["bench"] == {} and d24["inputs"] == {}, d24
 print("\nDRY RUN OK")

@@ -1,6 +1,7 @@
 """Val loss / acc of MTPLM checkpoints on every val row (no sampling noise), for the main head and each MTP head:
 the same evaluate() train_ar_baseline.py runs during training. Also bits per byte of the main head (comparable across
-tokenizers): loss x target tokens / (their bytes of text x ln 2), bytes from --tokenizer.
+tokenizers): loss x target tokens / (their bytes of text x ln 2), bytes from --tokenizer. With --sources also each
+source's text bytes (all its tokens): the same for one text in any tokenizer, so two lanes' val_v2.bin can be checked.
 
     python scripts/eval_full_val.py checkpoints/mtp_mini_1500/ckpt.pt checkpoints/ar_mini_1500/ckpt.pt
     python scripts/eval_full_val.py ckpt.pt --sources /kaggle/input/kaen-data-v2 --json sources.json  # per source
@@ -9,6 +10,7 @@ tokenizers): loss x target tokens / (their bytes of text x ln 2), bytes from --t
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -30,6 +32,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 def target_bytes(rows: torch.Tensor, lens: torch.Tensor) -> int:
     """Bytes of text that the targets of rows stand for (every token after a row's first; special tokens 0)."""
     return int(lens[rows[:, 1:].to("cpu", torch.long) & 0xFFFF].sum())
+
+
+def text_bytes(path: str, lens: torch.Tensor) -> dict:
+    """{source: bytes of text of all its tokens} of a kaen-data-v2 token file (the targets' bytes leave out each row's
+    first token and the tail past a source's last full row)."""
+    return {s: int(lens[seg.reshape(-1).to(torch.long) & 0xFFFF].sum()) for s, seg in source_rows(path, 1).items()}
 
 
 def bpb(loss: float, targets: int, nbytes: int) -> float:
@@ -78,6 +86,8 @@ def main():
                     help="auto = bf16 where native (Ampere+), fp16 on T4 / Turing; fp32 on CPU")
     args = ap.parse_args()
     lens = torch.tensor(token_lengths(args.tokenizer))
+    with open(args.tokenizer, "rb") as f:
+        print(f"tokenizer {args.tokenizer}: sha256 {hashlib.sha256(f.read()).hexdigest()[:12]}, {len(lens):,} tokens")
     if args.bpb_from:
         if not args.sources or args.ckpts:
             ap.error("--bpb-from needs --sources and no checkpoints")
@@ -91,7 +101,7 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp_dtype = autocast_dtype(args.amp_dtype, device)
     amp = lambda: torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None)  # noqa: E731
-    out = {}
+    out, tb = {}, text_bytes(os.path.join(args.sources, "val_v2.bin"), lens) if args.sources else {}
     for path in args.ckpts:
         ck = torch.load(path, map_location="cpu", weights_only=False)
         cfg, tc = ck["config"], ck["config"]["train"]
@@ -105,11 +115,13 @@ def main():
         for name, rows in sets.items():
             m = evaluate(model, SimpleNamespace(blocks=rows, device=device), tc, amp)
             t, nb = len(rows) * (rows.shape[1] - 1), target_bytes(rows, lens)
-            out[path][name] = {"rows": len(rows), **m, "targets": t, "bytes": nb, "val/bpb": bpb(m["val/loss"], t, nb)}
+            out[path][name] = {"rows": len(rows), **m, "targets": t, "bytes": nb, "val/bpb": bpb(m["val/loss"], t, nb),
+                               **({"text_bytes": tb[name]} if name in tb else {})}
             heads = " | ".join(f"{k[4:-5] or 'main'} {v:.4f}/{m[k[:-4] + 'acc']:.3f}" for k, v in m.items()
                                if k.endswith("loss"))
             print(f"{path} | {name if args.sources else 'full val'} ({len(rows)} rows): {heads} | "
-                  f"{out[path][name]['val/bpb']:.4f} bits/byte")
+                  f"{out[path][name]['val/bpb']:.4f} bits/byte | {nb:,} bytes as targets ({nb / t:.3f} per token)"
+                  + (f" of {tb[name]:,}" if name in tb else ""))
         if args.sources:
             tot = total(out[path])
             print(f"{path} | all sources: loss {tot['val/loss']:.4f} (token-weighted), {tot['val/bpb']:.4f} bits/byte")
