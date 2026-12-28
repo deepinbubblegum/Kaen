@@ -2,12 +2,15 @@
 top 2). Each shape is timed at 2 and 4 layers; per layer = (t4 - t2) / 2, the rest (embedding, head, CE) = t2 - 2 x
 per layer; the full model = layers x per layer + rest. No optimizer step. MoE: 300 no-grad batches with the bias step
 first, as training balances the experts (a random router alone sends ~2x the mean load to its busiest expert)."""
+import os
+import sys
 import time
 
 import torch
 
-from kaen.models.blocks import MoE
-from kaen.models.mtp import MTPLM
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from kaen.models.blocks import MoE  # noqa: E402
+from kaen.models.mtp import MTPLM  # noqa: E402
 
 dev, B, T = "cuda", 4, 1024
 amp = torch.autocast("cuda", torch.bfloat16)
