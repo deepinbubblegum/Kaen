@@ -1,6 +1,6 @@
 """Bits per byte of any causal LM (a Kaen checkpoint or a Hugging Face model) on one text: the documents of a
-kaen-data-v2 directory's val_v2.bin, decoded with the tokenizer its ids are in, then encoded by each model's own
-tokenizer. Each source's stream starts with the model's separator token and is cut into rows of seq_len + 1 tokens
+kaen-data-v2 directory's val_v2.bin, decoded with the tokenizer its ids are in, or of a JSONL file (fresh_text.py:
+articles written after every model's training data), encoded by each model's own tokenizer. Each source's stream starts with the model's separator token and is cut into rows of seq_len + 1 tokens
 that overlap by one, so every token after the separator is predicted once and every byte of the text is counted
 once: the bytes are the same for every model, and BPB = nats / (bytes x ln 2) compares tokenizers, sizes and
 training budgets. Also the compute: forward FLOPs per byte = 2 x the parameters a token's forward pass multiplies by
@@ -33,22 +33,31 @@ TOK_A = os.path.join(ROOT, "tokenizer", "tokenizer.json")
 
 
 def documents(data: str, max_bytes: int = 0) -> dict[str, list[str]]:
-    """{source: the text between its <|eos|>s} of data's val_v2.bin, decoded with the tokenizer its ids are in (a
-    re-encoded dataset's own tokenizer.json, else tokenizer A); max_bytes: only each source's first pieces up to
+    """{source: its documents}: of a JSONL file ({"source", "text"} a line, e.g. fresh_text.py's), or the text
+    between the <|eos|>s of a kaen-data-v2 directory's val_v2.bin, decoded with the tokenizer its ids are in (a
+    re-encoded dataset's own tokenizer.json, else tokenizer A); max_bytes: only each source's first documents up to
     that many UTF-8 bytes (0: all)."""
-    with open(os.path.join(data, "manifest.json")) as f:
-        m = json.load(f)
-    tok = Tokenizer.from_file(os.path.join(data, "tokenizer.json") if m.get("reencode") else TOK_A)
-    eos, out = tok.token_to_id("<|eos|>"), {}
-    for s, seg in source_rows(os.path.join(data, "val_v2.bin"), 1).items():
-        ids = (seg.reshape(-1).to(torch.long) & 0xFFFF).numpy()
-        assert len(ids) and ids[-1] == eos, f"{s}: its val_v2.bin segment does not end in <|eos|>"
-        cuts = [-1, *np.flatnonzero(ids == eos).tolist()]
-        docs = tok.decode_batch([ids[a + 1 : b].tolist() for a, b in zip(cuts, cuts[1:])], skip_special_tokens=False)
-        if max_bytes:
+    out = {}
+    if data.endswith(".jsonl"):
+        with open(data, encoding="utf-8") as f:
+            for line in f:
+                r = json.loads(line)
+                out.setdefault(r["source"], []).append(r["text"])
+    else:
+        with open(os.path.join(data, "manifest.json")) as f:
+            m = json.load(f)
+        tok = Tokenizer.from_file(os.path.join(data, "tokenizer.json") if m.get("reencode") else TOK_A)
+        eos = tok.token_to_id("<|eos|>")
+        for s, seg in source_rows(os.path.join(data, "val_v2.bin"), 1).items():
+            ids = (seg.reshape(-1).to(torch.long) & 0xFFFF).numpy()
+            assert len(ids) and ids[-1] == eos, f"{s}: its val_v2.bin segment does not end in <|eos|>"
+            cuts = [-1, *np.flatnonzero(ids == eos).tolist()]
+            out[s] = tok.decode_batch([ids[a + 1 : b].tolist() for a, b in zip(cuts, cuts[1:])],
+                                      skip_special_tokens=False)
+    if max_bytes:
+        for s, docs in out.items():
             n = np.cumsum([len(d.encode()) for d in docs])
-            docs = docs[: max(1, int(np.searchsorted(n, max_bytes, side="right")))]
-        out[s] = docs
+            out[s] = docs[: max(1, int(np.searchsorted(n, max_bytes, side="right")))]
     return out
 
 
@@ -158,7 +167,7 @@ def evaluate(label, kind, nll, encode, sep, docs, seq_len, batch, total, used, t
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--data", required=True, help="a kaen-data-v2 directory (or its re-encode): the text")
+    ap.add_argument("--data", required=True, help="the text: a kaen-data-v2 directory (or its re-encode) or a .jsonl")
     ap.add_argument("--kaen", nargs="*", default=[], help="LABEL=CKPT[=TOKENIZER] (tokenizer A by default)")
     ap.add_argument("--hf", nargs="*", default=[], help="[LABEL=]MODEL: a Hugging Face id or directory")
     ap.add_argument("--seq-len", type=int, default=256, help="tokens of context at most (Kaen's train.seq_len)")

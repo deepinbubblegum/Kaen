@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+import fresh_text  # noqa: E402
 import scoreboard as sb  # noqa: E402
 from eval_full_val import text_bytes  # noqa: E402
 from inspect_tokenizer import token_lengths  # noqa: E402
@@ -157,8 +158,14 @@ def test_scoreboard_notebook_on_fake_inputs(tmp_path, monkeypatch):
         setup = setup.replace(old, new)
     ns = {}
     exec(settings, ns)
-    ns.update(HF={"tiny": ((tmp_path / "hf").as_posix(), 1e9)}, BATCH=2)
+    assert ns["FRESH_SINCE"]  # on by default; here the articles are a file of our own (no network in tests)
+    ns.update(HF={"tiny": ((tmp_path / "hf").as_posix(), 1e9)}, BATCH=2, FRESH_SINCE=None)
     exec(setup, ns)
+    assert ns["TEXTS"] == {"val_v2": ns["DATA"]}
+    fresh = [{"source": "thai_fresh", "text": "บทความใหม่ " * 40}, {"source": "english_fresh", "text": "A new page. " * 40}]
+    with open(out / "fresh.jsonl", "w", encoding="utf-8") as f:
+        f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in fresh)
+    ns["TEXTS"]["fresh"] = (out / "fresh.jsonl").as_posix()
     norm = lambda p: os.path.normpath(p)  # noqa: E731
     assert norm(ns["DATA"]) == norm(inp / "kaen-data-v2")
     assert {k: norm(t) for k, (_, t) in ns["KAEN"].items()} == {
@@ -167,11 +174,64 @@ def test_scoreboard_notebook_on_fake_inputs(tmp_path, monkeypatch):
     assert not ns["FAILED"], ns["FAILED"]
     exec(table, ns)
     board = json.load(open(out / "scoreboard.json"))
-    assert set(board["results"]) == {"r22/gpu1", "r24/gpu0", "r24/gpu1", "tiny"} and not board["failed"]
-    r = board["results"]
+    assert list(board["results"]) == ["val_v2", "fresh"] and not board["failed"]
+    assert all(set(v) == {"r22/gpu1", "r24/gpu0", "r24/gpu1", "tiny"} for v in board["results"].values())
+    assert list(board["results"]["fresh"]["tiny"]["sources"]) == ["thai_fresh", "english_fresh"]
+    r = board["results"]["val_v2"]
     assert r["tiny"]["seq_len"] == 1024 and r["r24/gpu0"]["seq_len"] == 256
     assert board["train_tokens"] == {"r22/gpu1": 10 * 32 * 256, "r24/gpu0": 10 * 32 * 256, "r24/gpu1": 10 * 32 * 256,
                                      "tiny": 1e9}
     assert board["train_flops"]["tiny"] == 6 * r["tiny"]["compute_params"] * 1e9
     assert len({json.dumps({s: x["bytes"] for s, x in v["sources"].items()}) for v in r.values()}) == 1  # one text
     assert r["r24/gpu0"]["all"]["bpb"] == pytest.approx(r["r24/gpu1"]["all"]["bpb"])  # same weights, same ids here
+
+
+def test_documents_of_a_jsonl_file(tmp_path):
+    rows = [("a", "x" * 50), ("b", "ไทย" * 10), ("a", "y" * 50), ("a", "z" * 50)]
+    with open(tmp_path / "t.jsonl", "w", encoding="utf-8") as f:
+        f.writelines(json.dumps({"source": s, "text": t, "title": "?"}, ensure_ascii=False) + "\n" for s, t in rows)
+    assert sb.documents(str(tmp_path / "t.jsonl")) == {"a": ["x" * 50, "y" * 50, "z" * 50], "b": ["ไทย" * 10]}
+    assert sb.documents(str(tmp_path / "t.jsonl"), max_bytes=120) == {"a": ["x" * 50, "y" * 50], "b": ["ไทย" * 10]}
+
+
+def fake_wiki(pages: dict, per_page: int = 2):
+    """A MediaWiki API on pages {pageid: (created, info, text)}: logevents per_page at a time (with continue),
+    prop=info for many pageids, extracts for one; records every call."""
+    calls = []
+
+    def fetch(lang, params):
+        calls.append(dict(params))
+        if params.get("list") == "logevents":
+            ids = sorted((i for i in pages if pages[i][0] >= params["lestart"][:10]), key=lambda i: pages[i][0])
+            k = int(params.get("lecontinue", 0))
+            d = {"query": {"logevents": [{"pageid": i, "title": f"t{i}", "timestamp": pages[i][0]}
+                                         for i in ids[k : k + per_page]]}}
+            return {**d, "continue": {"lecontinue": str(k + per_page), "continue": "-||"}} if k + per_page < len(ids) else d
+        ids = [int(i) for i in str(params["pageids"]).split("|")]
+        if params["prop"] == "info":
+            return {"query": {"pages": [{"pageid": i, **pages[i][1]} for i in ids]}}
+        assert len(ids) == 1 and "extracts" in params["prop"]  # whole-article extracts: one page a request
+        return {"query": {"pages": [{"pageid": ids[0], **pages[ids[0]][1], "extract": pages[ids[0]][2]}]}}
+
+    return fetch, calls
+
+
+def test_fresh_text_takes_new_articles_only_and_fetches_no_redirect_or_stub():
+    long = "ข้อความ " * 300  # 3,000+ bytes
+    pages = {1: ("2026-05-30", {"length": 9000}, long),  # before since
+             2: ("2026-06-02", {"length": 9000}, long),
+             3: ("2026-06-03", {"length": 9000, "redirect": True}, ""),
+             4: ("2026-06-04", {"length": 900}, "สั้น"),  # stub: its wikitext is already under min_bytes
+             5: ("2026-06-05", {"missing": True}, ""),
+             6: ("2026-06-06", {"length": 2500}, "ย่อ " * 50),  # wikitext long enough, its plain text is not
+             7: ("2026-06-07", {"length": 9000}, long + "!"),
+             8: ("2026-06-08", {"length": 9000}, long + "?")}
+    fetch, calls = fake_wiki(pages)
+    out = fresh_text.collect("th", "thai_fresh", "2026-06-01", 10**9, 2000, fetch)
+    assert [r["pageid"] for r in out] == [2, 7, 8] and out[1]["text"] == (long + "!").strip()
+    assert {r["source"] for r in out} == {"thai_fresh"} and out[0]["created"] == "2026-06-02"
+    extracts = [c["pageids"] for c in calls if "extracts" in c.get("prop", "")]
+    assert extracts == [2, 6, 7, 8]  # never a redirect, a deleted page or a stub by its wikitext
+    fetch, calls = fake_wiki(pages)
+    assert [r["pageid"] for r in fresh_text.collect("th", "t", "2026-06-01", 3000, 2000, fetch)] == [2]  # max_bytes
+    assert [c["pageids"] for c in calls if "extracts" in c.get("prop", "")] == [2]
