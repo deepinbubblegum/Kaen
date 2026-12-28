@@ -1,17 +1,18 @@
-"""Inspect a byte-level tokenizer.json (BPE or Unigram) before designing tokenizer_v2: its vocabulary by kind (Thai,
-Latin, digits, whitespace, symbols, pieces of a UTF-8 character), and its cuts on Thai Wikipedia, Thai web, Python and
-numbers, with the counts to improve on: Thai vowel / tone marks cut off their consonant, leading vowels (เ แ โ ใ ไ)
-cut off the consonant after them, cuts inside a character, multi-digit tokens, indentation tokens. With --newmm, also
-the Thai cuts that fall inside a word and the word starts kept as cuts, against PyThaiNLP's newmm (pip install
-pythainlp).
+"""Inspect a tokenizer.json (byte-level BPE or Unigram, or a Unicode Unigram with byte fallback) for tokenizer_v2:
+its vocabulary by kind (Thai, Latin, digits, whitespace, symbols, pieces of a UTF-8 character), and its cuts on Thai
+Wikipedia, Thai web, Python and numbers, with the counts to improve on: Thai vowel / tone marks cut off their
+consonant, leading vowels (เ แ โ ใ ไ) cut off the consonant after them, cuts inside a character, multi-digit tokens,
+indentation tokens. With --newmm, also the Thai cuts that fall inside a word and the word starts kept as cuts,
+against PyThaiNLP's newmm (pip install pythainlp).
 
     python scripts/inspect_tokenizer.py                                       # tokenizer/tokenizer.json, built-in text
     python scripts/inspect_tokenizer.py --sources /kaggle/input/kaen-data-v2  # + each val_v2.bin source's own text
     python scripts/inspect_tokenizer.py --sources DIR --newmm --compare A=tokenizer/tokenizer.json B=B/tokenizer.json
 
 --compare encodes the same text with every tokenizer: val_v2.bin's ids are decoded with --tokenizer (the one the data
-was encoded with), one document at a time. Per tokenizer and text, also: encode speed (encode_batch, every core),
-<unk> tokens, and the documents that do not decode back exactly; and the totals over all of val_v2.
+was encoded with), one document at a time. Per tokenizer and text, also: encode speed (encode_batch_fast, every
+core), <unk> tokens, and the documents that do not decode back exactly; and the totals over all of val_v2. gate()
+reads the result: does a candidate pass to replace another.
 """
 from __future__ import annotations
 
@@ -45,6 +46,7 @@ THAI_DIGITS = set("๐๑๒๓๔๕๖๗๘๙")
 SHOW = {" ": "␣", "\n": "↵", "\t": "→"}
 THAI_RUN = re.compile("[\u0E00-\u0E7F]+")  # the Thai block, as the pre-tokenizer's Thai runs
 THAI_WORDS = re.compile("[\u0E00-\u0E4F\u0E5A-\u0E7F]+")  # Thai letters: the block without the digits ๐-๙
+BYTE_PIECE = re.compile("<0x([0-9A-F]{2})>")  # byte fallback: the piece of one byte
 
 
 def byte_decoder() -> dict[str, int]:
@@ -56,12 +58,23 @@ def byte_decoder() -> dict[str, int]:
 
 
 def vocab_bytes(path: str) -> tuple[dict, dict, set]:
-    """A tokenizer.json's raw json, {id: its bytes} of the regular tokens, and the special ids."""
+    """A tokenizer.json's raw json, {id: the bytes of text it stands for} of the regular tokens, and the special ids.
+    A ByteLevel token is GPT-2's stand-ins for bytes; any other is its own text in UTF-8, except with byte fallback,
+    where <0xXX> is the one byte XX."""
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
-    dec, special, v = byte_decoder(), {a["id"] for a in raw["added_tokens"]}, raw["model"]["vocab"]
+    special, m = {a["id"] for a in raw["added_tokens"]}, raw["model"]
+    v = m["vocab"]
     ids = v.items() if isinstance(v, dict) else ((s, i) for i, (s, _) in enumerate(v))  # BPE {s: id}, Unigram [[s, x]]
-    return raw, {i: bytes(dec[ch] for ch in s) for s, i in ids if i not in special}, special
+    if (raw.get("decoder") or {}).get("type") == "ByteLevel":
+        dec = byte_decoder()
+        return raw, {i: bytes(dec[ch] for ch in s) for s, i in ids if i not in special}, special
+    fallback = m.get("byte_fallback")
+
+    def piece(s: str) -> bytes:
+        b = fallback and BYTE_PIECE.fullmatch(s)
+        return bytes([int(b.group(1), 16)]) if b else s.encode()
+    return raw, {i: piece(s) for s, i in ids if i not in special}, special
 
 
 def token_lengths(path: str) -> list[int]:
@@ -265,7 +278,7 @@ def main(argv=None) -> dict:
         cuts = []
         for name, (tok, vocab, unk) in toks.items():
             t0 = time.perf_counter()
-            ids = [e.ids for e in tok.encode_batch(ds, add_special_tokens=False)]
+            ids = [e.ids for e in tok.encode_batch_fast(ds, add_special_tokens=False)]
             dt = time.perf_counter() - t0
             back = tok.decode_batch(ids, skip_special_tokens=False)
             pieces = [[vocab[i] for i in x if i in vocab] for x in ids]  # no special tokens
@@ -280,7 +293,7 @@ def main(argv=None) -> dict:
     val = [t for t in out["texts"] if t.startswith("val_v2 ")]
     if val:
         nb = sum(out["texts"][t]["bytes"] for t in val)
-        print(f"\n[val_v2, all {len(val)} sources] {nb:,} bytes; encode_batch on {os.cpu_count()} CPUs")
+        print(f"\n[val_v2, all {len(val)} sources] {nb:,} bytes; encode_batch_fast on {os.cpu_count()} CPUs")
         for name, t in out["tokenizers"].items():
             r = {k: sum(t["texts"][x][k] for x in val) for k in ("tokens", "encode_s", "unk", "bad_docs")}
             t["val_v2"] = {**r, "bytes_per_token": nb / r["tokens"], "mb_per_s": nb / 1e6 / r["encode_s"]}
@@ -291,6 +304,34 @@ def main(argv=None) -> dict:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump(out, f, ensure_ascii=False, indent=1)
     return out
+
+
+def gate(out: dict, cand: str, base: str, ref: str, tolerance: float = 0.005) -> tuple[bool, list[str]]:
+    """Does cand pass to replace base? From main()'s result with --sources (all of val_v2) and --newmm: no <|unk|>
+    and every document decoding back exactly, on every text; at most base's val_v2 tokens x (1 + tolerance), and
+    fewer than ref's; on each Thai source of val_v2, cleaner cuts than base: a smaller share of the Thai cuts cutting
+    a mark off, a smaller share of the cuts between Thai letters inside a newmm word, no more cuts inside a
+    character. Returns the verdict and one line per check."""
+    assert "newmm" in out, "gate needs main(--newmm)"
+    t, checks = out["tokenizers"], []
+    for what, key in (("<unk> tokens", "unk"), ("documents that do not decode back", "bad_docs")):
+        n = sum(r[key] for r in t[cand]["texts"].values())
+        checks.append((f"{cand} {what}: {n:,} (all texts) == 0", n == 0))
+    n = {k: t[k]["val_v2"]["tokens"] for k in (cand, base, ref)}
+    checks += [(f"{cand} val_v2 tokens {n[cand]:,} <= {base} {n[base]:,} x {1 + tolerance:g} = "
+                f"{n[base] * (1 + tolerance):,.0f}", n[cand] <= n[base] * (1 + tolerance)),
+               (f"{cand} val_v2 tokens {n[cand]:,} < {ref} {n[ref]:,}", n[cand] < n[ref])]
+    thai = [x for x in out["texts"] if x.startswith("val_v2 thai")]
+    assert thai, "gate needs main(--sources): no Thai source of val_v2"
+    for text in thai:
+        c, b = t[cand]["texts"][text], t[base]["texts"][text]
+        for what, key, of in (("marks cut off", "mark cut off", "thai cuts"),
+                              ("cuts inside a word", "cut inside a word", "thai letter cuts")):
+            x, y = (r.get(key, 0) / max(r.get(of, 0), 1) for r in (c, b))
+            checks.append((f"{text}: {what} {x:.2%} < {base} {y:.2%}", x < y))
+        x, y = (r.get("inside a character", 0) for r in (c, b))
+        checks.append((f"{text}: cuts inside a character {x:,} <= {base} {y:,}", x <= y))
+    return all(ok for _, ok in checks), [f"{'ok  ' if ok else 'FAIL'} {what}" for what, ok in checks]
 
 
 if __name__ == "__main__":

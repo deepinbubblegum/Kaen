@@ -1,5 +1,6 @@
 """Train Kaen's byte-level BPE tokenizer (Thai / English / Python) and optionally encode a corpus. unigram_from() turns
-a trained BPE into a Unigram model over the same vocabulary (Viterbi encoding).
+a trained BPE into a Unigram model over the same vocabulary (Viterbi encoding); unigram_pruned() makes a Unicode
+Unigram (whole characters, byte fallback) by pruning a bigger BPE's vocabulary down, as SentencePiece does.
 
 Usage:
     python scripts/train_tokenizer.py --files data/raw/*.txt --out tokenizer/
@@ -13,6 +14,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import unicodedata
 from array import array
@@ -20,6 +22,8 @@ from typing import Iterable, Iterator
 
 import numpy as np
 from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
+
+from inspect_tokenizer import byte_decoder
 
 VOCAB_SIZE = 32768
 SPECIAL_TOKENS = [
@@ -58,14 +62,17 @@ SAMPLES = {
 
 
 def pre_tokenizer(pattern: str = PRETOKENIZE_PATTERN, max_space_run: int | None = None,
-                  word_sep: str | None = None) -> pre_tokenizers.PreTokenizer:
+                  word_sep: str | None = None, byte_level: bool = True) -> pre_tokenizers.PreTokenizer:
     """Split by pattern, cut runs of spaces / tabs into pieces of at most max_space_run (so no whitespace token is
-    longer), then bytes. word_sep (training only): split at it first and drop it, so no merge crosses it."""
+    longer), then bytes (byte_level). word_sep (training only): split at it first and drop it, so no merge crosses
+    it."""
     steps = [pre_tokenizers.Split(word_sep, behavior="removed")] if word_sep else []
     steps.append(pre_tokenizers.Split(Regex(PATTERNS.get(pattern, pattern)), behavior="isolated"))
     if max_space_run:
         steps.append(pre_tokenizers.Split(Regex(f"[ \\t]{{{max_space_run}}}"), behavior="isolated"))
-    return pre_tokenizers.Sequence([*steps, pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)])
+    if byte_level:
+        steps.append(pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False))
+    return pre_tokenizers.Sequence(steps)
 
 
 def build_tokenizer(pattern: str = PRETOKENIZE_PATTERN, max_space_run: int | None = None,
@@ -113,19 +120,92 @@ def unigram_from(bpe: Tokenizer, texts: list[str], pattern: str = PRETOKENIZE_PA
     every token stays usable). Normalizer, pre-tokenizer, decoder and special tokens stay bpe's."""
     counter = Tokenizer.from_str(bpe.to_str())
     counter.pre_tokenizer = pre_tokenizer(pattern, max_space_run, word_sep)
-    n = np.zeros(bpe.get_vocab_size(), dtype=np.int64)
-    for i in range(0, len(texts), 4096):
-        encs = counter.encode_batch([strip_special(t) for t in texts[i : i + 4096]], add_special_tokens=False)
-        n += np.bincount(np.concatenate([np.array(e.ids, dtype=np.int64) for e in encs]), minlength=len(n))
+    n = id_counts(counter, texts)
     raw = json.loads(bpe.to_str())
     vocab = raw["model"]["vocab"]
     pieces = sorted(vocab, key=vocab.get)
     assert [vocab[p] for p in pieces] == list(range(len(n))), "BPE ids are not 0..V-1"
     assert set(pre_tokenizers.ByteLevel.alphabet()) <= set(pieces), "a byte has no token: encoding could fail"
-    score = np.log((n + 0.5) / (n.sum() + 0.5 * len(n)))
     raw["model"] = {"type": "Unigram", "unk_id": None, "byte_fallback": False,
-                    "vocab": [[p, float(x)] for p, x in zip(pieces, score)]}
+                    "vocab": [[p, float(x)] for p, x in zip(pieces, log_shares(n))]}
     return Tokenizer.from_str(json.dumps(raw))
+
+
+def id_counts(tok: Tokenizer, texts: list[str]) -> np.ndarray:
+    """How many times tok makes each id on texts (special-token strings blanked out first)."""
+    n = np.zeros(tok.get_vocab_size(), dtype=np.int64)
+    for i in range(0, len(texts), 4096):
+        encs = tok.encode_batch_fast([strip_special(t) for t in texts[i : i + 4096]], add_special_tokens=False)
+        n += np.bincount(np.concatenate([np.array(e.ids, dtype=np.int64) for e in encs]), minlength=len(n))
+    return n
+
+
+def log_shares(n: np.ndarray) -> np.ndarray:
+    """Unigram scores from counts: the log of each share, +0.5 each so that no piece is unusable."""
+    return np.log((n + 0.5) / (n.sum() + 0.5 * len(n)))
+
+
+BYTE_PIECES = [f"<0x{b:02X}>" for b in range(256)]  # byte fallback: ids 10-265 of a unicode_unigram()
+
+
+def unicode_unigram(pieces: list[str], scores, pattern: str = PRETOKENIZE_PATTERN, max_space_run: int | None = None,
+                    word_sep: str | None = None) -> Tokenizer:
+    """A Unigram over whole characters: ids = SPECIAL_TOKENS, BYTE_PIECES (a character no piece covers is encoded as
+    its UTF-8 bytes, so nothing is ever <|unk|>), then pieces with their scores. The pre-tokenizer splits as
+    pre_tokenizer() without ByteLevel, so a Thai character is one lattice step, not three. Byte pieces score -1e9:
+    the model also matches them against the text, and literal "<0x41>" must stay 6 characters, not become "A"."""
+    vocab = [(t, -1e9) for t in (*SPECIAL_TOKENS, *BYTE_PIECES)] + list(zip(pieces, map(float, scores)))
+    assert len({p for p, _ in vocab}) == len(vocab), "a piece is a special token, a byte piece or twice in pieces"
+    tok = Tokenizer(models.Unigram(vocab, SPECIAL_TOKENS.index("<|unk|>"), byte_fallback=True))
+    tok.normalizer = normalizers.NFC()
+    tok.pre_tokenizer = pre_tokenizer(pattern, max_space_run, word_sep, byte_level=False)
+    tok.decoder = decoders.Sequence([decoders.ByteFallback(), decoders.Fuse()])
+    tok.add_special_tokens(SPECIAL_TOKENS)
+    return tok
+
+
+def split_score(piece: str, logp: dict[str, float], longest: int) -> float:
+    """The best score of piece cut into two or more other pieces of logp (-inf if it cannot be)."""
+    best = [0.0] + [-math.inf] * len(piece)
+    for b in range(1, len(piece) + 1):
+        for a in range(max(0, b - longest), b):
+            x = logp.get(piece[a:b]) if b - a < len(piece) else None
+            if x is not None and best[a] + x > best[b]:
+                best[b] = best[a] + x
+    return best[-1]
+
+
+def unigram_pruned(bpe: Tokenizer, texts: list[str], vocab_size: int, pattern: str = PRETOKENIZE_PATTERN,
+                   max_space_run: int | None = None, word_sep: str | None = None, shrink: float = 0.25,
+                   log=print) -> Tokenizer:
+    """A unicode_unigram() of vocab_size ids, pruned from bpe's tokens that are whole characters (a bigger BPE than
+    vocab_size, trained on texts). Each round: Viterbi-encode texts (split at word_sep, as bpe was trained), score
+    every piece by its share of the tokens, and drop the pieces whose loss is smallest, at most shrink of them a
+    round, as SentencePiece prunes: loss = count x (its score - the best score of the same text cut into other
+    pieces), how much likelihood the texts lose without it. Single characters are never dropped. A last round scores
+    the pieces kept."""
+    dec, vocab = byte_decoder(), json.loads(bpe.to_str())["model"]["vocab"]
+    pieces = []
+    for p, _ in sorted(vocab.items(), key=lambda kv: kv[1])[len(SPECIAL_TOKENS):]:
+        try:
+            pieces.append(bytes(dec[c] for c in p).decode("utf-8"))
+        except UnicodeDecodeError:  # part of a character: byte fallback covers it
+            pass
+    head, scores = len(SPECIAL_TOKENS) + len(BYTE_PIECES), np.zeros(len(pieces))  # round 0: fewest tokens wins
+    while True:
+        n = id_counts(unicode_unigram(pieces, scores, pattern, max_space_run, word_sep), texts)[head:]
+        scores = log_shares(n)
+        drop = min(head + len(pieces) - vocab_size, max(1, int(shrink * len(pieces))))
+        log(f"  {head + len(pieces):,} ids: {int((n == 0).sum()):,} pieces unused" +
+            (f", dropping {drop:,}" if drop > 0 else ""))
+        if drop <= 0:
+            return unicode_unigram(pieces, scores, pattern, max_space_run)
+        logp, longest = dict(zip(pieces, scores)), max(map(len, pieces))
+        loss = np.array([math.inf if len(p) == 1 else 0.0 if c == 0 else c * (x - split_score(p, logp, longest))
+                         for p, c, x in zip(pieces, n, scores)])
+        assert np.isfinite(loss).sum() >= drop, "not enough pieces longer than one character to reach vocab_size"
+        keep = np.sort(np.argsort(loss, kind="stable")[drop:])
+        pieces, scores = [pieces[i] for i in keep], scores[keep]
 
 
 def strip_special(text: str) -> str:
@@ -177,7 +257,7 @@ def encode_to_bin(tokenizer: Tokenizer, files: list[str], out_path: str,
 
     def flush(batch: list[str], out) -> int:
         n = 0
-        for enc in tokenizer.encode_batch(batch, add_special_tokens=False):
+        for enc in tokenizer.encode_batch_fast(batch, add_special_tokens=False):
             array("H", enc.ids).tofile(out)  # native byte order (little-endian on x86/ARM)
             n += len(enc.ids)
         return n

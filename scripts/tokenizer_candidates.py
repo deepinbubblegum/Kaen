@@ -5,10 +5,12 @@ share of the bytes; decoded with the tokenizer train.bin was encoded with. Every
 text. D1 adds PyThaiNLP newmm word boundaries (pip install pythainlp) for training only: merges never cross a Thai
 word, and the saved tokenizer.json is the plain C1 pre-tokenizer (pure BPE when encoding, no segmenter). D2 is D1's
 vocabulary as a Unigram model scored on the same word-separated text (train_tokenizer.unigram_from): Viterbi encoding,
-no segmenter either.
+no segmenter either. D3: a BPE seed_ratio x --vocab-size on the word-separated text, pruned down to --vocab-size as a
+Unicode Unigram (train_tokenizer.unigram_pruned): whole characters, byte fallback, no segmenter.
 
     python scripts/tokenizer_candidates.py --data /kaggle/input/kaen-data-v2 --out tokenizers --sample-mb 400
     python scripts/tokenizer_candidates.py --data DIR --out r2 --candidates C1 D1 D2 --reuse r1   # copy C1, D1
+    python scripts/tokenizer_candidates.py --data DIR --out r3 --candidates D1 D2 D3 --reuse r2   # round 3
 """
 from __future__ import annotations
 
@@ -27,7 +29,7 @@ from tokenizers import Tokenizer
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from inspect_tokenizer import THAI_WORDS, newmm, token_lengths  # noqa: E402
-from train_tokenizer import WORD_SEP, sanity_check, train, unigram_from  # noqa: E402
+from train_tokenizer import WORD_SEP, sanity_check, train, unigram_from, unigram_pruned  # noqa: E402
 
 CANDIDATES = {
     "B": {"pattern": "v1"},                                           # v1's rules, retrained on the v2 mix
@@ -35,6 +37,7 @@ CANDIDATES = {
     "C2": {"pattern": "c2", "max_space_run": 16},                     # + " 1": a space joins the digit after it
     "D1": {"pattern": "c1", "max_space_run": 16, "words": "newmm"},   # C1 + no merge across a newmm Thai word
     "D2": {"pattern": "c1", "max_space_run": 16, "words": "newmm", "unigram_of": "D1"},  # D1's vocab, Viterbi
+    "D3": {"pattern": "c1", "max_space_run": 16, "words": "newmm", "seed_ratio": 1.5},  # BPE 1.5x, pruned, Unicode
 }
 
 
@@ -141,11 +144,19 @@ def main(argv=None) -> dict:
         t0 = time.perf_counter()
         if spec.get("unigram_of"):
             tok = unigram_from(toks[spec["unigram_of"]], seps, spec["pattern"], spec.get("max_space_run"), WORD_SEP)
+        elif spec.get("seed_ratio"):
+            seed = train(seps, int(spec["seed_ratio"] * args.vocab_size), args.min_frequency, spec["pattern"],
+                         spec.get("max_space_run"), WORD_SEP, show_progress=False)
+            print(f"\n{name}: seed BPE {seed.get_vocab_size():,} tokens in {time.perf_counter() - t0:.0f} s; pruning:")
+            out["candidates"][name] = {"seed_tokens": seed.get_vocab_size()}
+            tok = unigram_pruned(seed, seps, args.vocab_size, spec["pattern"], spec.get("max_space_run"), WORD_SEP)
         else:
             tok = train(seps if spec.get("words") else docs, args.vocab_size, args.min_frequency, spec["pattern"],
                         spec.get("max_space_run"), WORD_SEP if spec.get("words") else None, show_progress=False)
         tok.save(path)
-        toks[name], out["candidates"][name] = tok, {**spec, "path": path, "train_s": time.perf_counter() - t0}
+        toks[name] = tok
+        out["candidates"][name] = {**spec, **out["candidates"].get(name, {}), "path": path,
+                                   "train_s": time.perf_counter() - t0}
         print(f"\n{name} {spec}: {tok.get_vocab_size():,} tokens in {out['candidates'][name]['train_s']:.0f} s -> "
               f"{path}")
         if spec.get("unigram_of"):
