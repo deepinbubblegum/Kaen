@@ -1,7 +1,7 @@
 # Kaen MoE on Kaggle GPU T4 x2 (2026-12-29/30, local RTX 3060 measurements; not yet run on a T4). Its steps, each
 # measured at equal tokens against the one before: MoE 16 experts + qk_norm / lr 4e-3 / decay 0.4 matched dense v1 at
 # full length 1.60x faster; then batch 64 and 3 Newton-Schulz steps for the experts (1.5x), gate | up as one matmul
-# (1.04x), then 8 experts in place of 16 (1.14x). Together ~2.7x dense v1 if the shorter checks hold at full length.
+# (1.04x), then 8 experts in place of 16 (1.14x). Together ~2.9x dense v1 if the shorter checks hold at full length.
 # Same keys as configs/mtp_mini_kaggle_t4x2.yaml (v1, untouched), with:
 # - model: d512 x 8, 8 heads / 2 KV, qk_norm, MoE FFNs (8 experts, top 2, hidden 688): 91.3M params, 39.4M per token;
 # - lr 4e-3 (min 4e-4), WSD decay over the last 40% of steps;
