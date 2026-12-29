@@ -102,10 +102,16 @@ class MoE(nn.Module):
         if self.training:
             self.load += counts
         order = e.argsort(stable=True)  # pairs grouped by expert
-        xs = flat[order // k].split(counts.tolist())  # the one host sync; an expert with 0 rows still runs (DDP)
+        # Rows and weights cast to autocast's dtype once, and gate | up as one matmul per expert: no per-expert casts,
+        # and x's grad from gate and up sums inside that matmul (fp32 accumulate). -2.2 ms of 25 per layer's fwd+bwd
+        # at 64 x 256 tokens (MoE ~150M); the parameters stay w_gate / w_up (Muon: separate matrices)
+        dt = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else flat.dtype
+        xs = flat[order // k].to(dt).split(counts.tolist())  # the one host sync; an expert with 0 rows still runs (DDP)
+        h = self.w_gate.shape[1]
         # unbind: one stack of the experts' grads in backward (indexing w[i] would add a full-size zero tensor each)
-        ys = torch.cat([F.linear(F.silu(F.linear(xi, g)) * F.linear(xi, u), d) for xi, g, u, d in
-                        zip(xs, self.w_gate.unbind(0), self.w_up.unbind(0), self.w_down.unbind(0))])
+        gu = torch.cat([self.w_gate.to(dt), self.w_up.to(dt)], 1).unbind(0)
+        ys = torch.cat([F.linear(F.silu(a) * b, d) for xi, g, d in zip(xs, gu, self.w_down.to(dt).unbind(0))
+                        for a, b in [F.linear(xi, g).split(h, -1)]])
         y = ys.new_empty(ys.shape).index_copy(0, order, ys)  # back to (token, slot) order
         return (y * w[:, None]).view(-1, k, flat.shape[-1]).sum(1).view(x.shape)
 
