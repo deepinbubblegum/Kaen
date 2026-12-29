@@ -5,6 +5,12 @@ WSD lr 4e-3 / decay 0.4, fp16 + GradScaler). Every --eval-every steps both are s
 ELBO per token (an upper bound on its NLL; midpoint rule over --k mask rates, the same masks at every eval).
 
     python scripts/probe_data_constrained.py --objective mdlm --rows 2000 --steps 2000 --out probe_mdlm.json
+
+Local RTX 3060, 2026-12-29 (val: AR NLL / MDLM NELBO per token, best over the run):
+  2,000 rows (0.51M tokens, ~44 params per token), 32 epochs: AR 6.145 (epoch 4, then 12.1 by epoch 32),
+      MDLM 6.618 (epoch 12, 7.06 by epoch 32). MDLM shrugs off repetition, AR's best is still lower.
+  50,000 rows (12.85M tokens, ~0.6 tokens per param as Kaen 1B on 0.6B tokens), 16 epochs: AR 3.885,
+      MDLM 4.581, both at epoch 16 and still improving. AR leads by 0.70 (0.99 at epoch 10).
 """
 import argparse
 import json

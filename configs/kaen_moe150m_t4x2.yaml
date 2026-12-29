@@ -1,4 +1,4 @@
-# Kaen MoE ~150M on Kaggle GPU T4 x2: the 2026-12-29 local recipe that reached dense v1's quality ~2.2x faster.
+# Kaen MoE ~150M on Kaggle GPU T4 x2: the 2026-12-29 local recipe that matches dense v1 at 4,500 steps 1.6x faster.
 # Same keys as configs/mtp_mini_kaggle_t4x2.yaml (v1, untouched), with:
 # - model: d512 x 8, 8 heads / 2 KV, MoE FFNs (16 experts, top 2): 160.5M params, 39.4M per token;
 # - qk_norm (lets Muon / AdamW take a 2.7x higher lr), lr 4e-3 (min 4e-4), WSD decay over the last 40% of steps.
@@ -9,8 +9,10 @@
 #   this MoE, this recipe                    400 steps 4.7937 in 155 s; 600 steps 4.5259 in 241 s, peak 4.12 GB
 #   this MoE, this recipe, fp16 (T4's dtype) 600 steps 4.5258, no step skipped (not yet run on a T4)
 # Twice as long: dense v1 1200 steps 4.2438 in 727 s (5.78 GB); this MoE + recipe 1000 steps 4.2486 in 388 s,
-# 1050 steps 4.2235 in 392 s: 1.85x faster (2.2x at 600 steps). The lead shrinks as runs get longer, so
-# check it at 4,500 steps as a DEV lane against v1 before it replaces anything. Commands as in
+# 1050 steps 4.2235 in 392 s: 1.85x faster (2.2x at 600 steps).
+# Full length, 4,500 steps (this config as is; dense with v1's): dense v1 3.7142 in 2,607 s (0.579 s/step, 5.78 GB);
+# this MoE + recipe 3.7205 in 1,627 s (0.361 s/step, 4.12 GB). Equal loss (seed noise ~0.01) 1.60x faster, -29% memory;
+# per step MoE trails dense by 0.007 at 1500, 0.025 at 3000, 0.006 at 4500. Not yet run on a T4. Commands as in
 # configs/mtp_mini_kaggle_t4x2.yaml (one run per GPU, or torchrun with train.batch_size=16).
 model:
   vocab_size: 32768
