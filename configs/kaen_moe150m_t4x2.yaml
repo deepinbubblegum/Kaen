@@ -1,0 +1,72 @@
+# Kaen MoE ~150M on Kaggle GPU T4 x2: the 2026-12-29 local recipe that reached dense v1's quality ~2.2x faster.
+# Same keys as configs/mtp_mini_kaggle_t4x2.yaml (v1, untouched), with:
+# - model: d512 x 8, 8 heads / 2 KV, MoE FFNs (16 experts, top 2): 160.5M params, 39.4M per token;
+# - qk_norm (lets Muon / AdamW take a 2.7x higher lr), lr 4e-3 (min 4e-4), WSD decay over the last 40% of steps.
+# Local RTX 3060, seed 1338, data/train.bin, full v1 val, 8,192 tokens/step, warmup 15%, bf16:
+#   dense d1024 x 10 (144.3M), v1 recipe     600 steps 4.7681 in 359 s, peak 6.41 GB
+#   dense d1024 x 10, this recipe            400 steps 4.9012 in 252 s
+#   this MoE, v1 recipe                      600 steps 4.8485 in 223 s
+#   this MoE, this recipe                    400 steps 4.7937 in 155 s; 600 steps 4.5259 in 241 s, peak 4.12 GB
+#   this MoE, this recipe, fp16 (T4's dtype) 600 steps 4.5258, no step skipped (not yet run on a T4)
+# Unchecked at 4,500 steps: run it as a DEV lane against v1 before it replaces anything. Commands as in
+# configs/mtp_mini_kaggle_t4x2.yaml (one run per GPU, or torchrun with train.batch_size=16).
+model:
+  vocab_size: 32768
+  d_model: 512
+  n_layers: 8
+  n_heads: 8
+  n_kv_heads: 2
+  qk_norm: true                 # this recipe (v1: false)
+  value_residual: true          # ResFormer (round 18: -0.06 on v2-B; on in v1's rounds 20-21)
+  moe_experts: 16               # this recipe (v1: 0)
+  moe_top_k: 2                  # experts per token
+  moe_hidden: 0                 # expert hidden size; 0 = dense hidden // moe_top_k (the dense FLOPs per token)
+  adaptive_cutoffs: null        # e.g. [4096, 12288]: AdaptiveVocab (frequency clusters, tied) for tok_emb / lm_head
+  adaptive_div: 2               # tail cluster i has dim d_model // adaptive_div ** i
+  scaled_residual_init: false
+  max_seq_len: 1024
+  tie_weights: true
+  mtp_depth: 0                  # AR (round 21: D=3 heads reach only ~0.97x on this trunk); 2 = heads for t+2, t+3
+  mtp_lambda: 0.3               # loss = main + 0.3 * mean(MTP losses)
+  ce_chunk: 2048                # custom_chunked chunk / eval chunk (0 = plain CE)
+  ce_backend: auto              # auto = liger if liger-kernel is installed (Linux + CUDA), else custom_chunked
+  mtp_ce_frac: 0.5              # training: CE on a random fraction of each MTP head's positions (main: always all)
+  mtp_vocab: 0                  # > 0: MTP head CE over the top-K train.bin tokens only; 0 = full vocabulary
+
+data:
+  train_bin: data/train.bin
+  val_bin: data/val.bin
+  synthetic: false
+  train_sources: null           # [names]: train on these sources of a kaen-data-v2 train.bin only (its manifest.json)
+
+train:
+  seed: 1337
+  seq_len: 256
+  batch_size: 32                # rows per forward per GPU: 32 x 256 = 8,192 tokens/step (DDP: 16 x 2 GPUs);
+  grad_accum: 1                 # the batch the lr / WSD settings were tuned at
+  max_steps: 4500               # 0.94 epoch of train.bin (39.2M tokens = 4,764 steps of 32 x 257-token rows)
+  lr: 4.0e-3                    # this recipe (v1: 1.5e-3)
+  min_lr: 4.0e-4                # this recipe (v1: 1.5e-4)
+  warmup_steps: 150
+  schedule: wsd                 # wsd: constant, then linear to min_lr over the last decay_frac | cosine to min_lr
+  decay_frac: 0.4               # this recipe (v1: 0.2)
+  weight_decay: 0.1
+  betas: [0.9, 0.95]
+  grad_clip: 1.0
+  amp_dtype: auto               # T4 (sm_75, no native bf16) -> fp16 + GradScaler; bf16 on Ampere+
+  compile: false                # untested on T4; off (22M gains don't pay the per-session compile time)
+  compile_mode: default         # or reduce-overhead (CUDA graphs)
+  fused_adamw: true             # used only when every param is a CUDA float tensor
+  optimizer: muon               # adamw | muon (rounds 12-14: -0.10 to -0.12 on v2-B AR)
+  muon_lr: null                 # null = lr
+  muon_ns_dtype: fp16           # null = bf16 where native, else fp32 | fp16 (T4: half fp32's overhead, same loss)
+  mtp_start_frac: 0.0           # AR-then-MTP: AR-only for the first fraction of steps (0.7 lost to D=2 f0.5)
+  init_from: ""                 # a checkpoint whose weights start this run (an AR one: MTP modules start fresh)
+  freeze_trunk: false           # with init_from: train only the MTP modules
+  log_every: 50
+  eval_every: 1500              # full val (1,457 rows; sharded over the GPUs under DDP): 1500, 3000, 4500
+  eval_steps: [2700]            # + the end of the constant-lr phase (WSD decays over steps 2701..4500)
+  save_steps: []                # extra weights-only ckpt_{step}.pt (also evaluated there; no resume)
+  save_every: 500               # rolling out_dir/ckpt.pt (one file, ~1.4 GB here with optimizer state) for --resume
+  eval_vocab: 0                 # MTP runs: also val/mtp{k}_sl_* over the top-K train tokens (mtp_vocab wins)
+  out_dir: /kaggle/working/checkpoints/kaen_moe150m_t4x2
