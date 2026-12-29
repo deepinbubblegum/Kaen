@@ -13,6 +13,10 @@ Local RTX 3060, 2026-12-29 (val: AR NLL / MDLM NELBO per token, best over the ru
       MDLM 6.618 (epoch 12, 7.06 by epoch 32). MDLM shrugs off repetition, AR's best is still lower.
   50,000 rows (12.85M tokens, ~0.6 tokens per param as Kaen 1B on 0.6B tokens), 16 epochs: AR 3.885,
       MDLM 4.581, both at epoch 16 and still improving. AR leads by 0.70 (0.99 at epoch 10).
+NCM vs AR, 2026-12-30, 48,000 rows (12.3M tokens), 1500 steps = one epoch, val at steps 500 / 1000 / 1500:
+  AR (22.0M)                              4.9011 / 4.5416 / 4.1801
+  NCM enc 2 + main 8 + dec 2, chunk 4     5.5256 / 4.8134 / 4.3822, val tokens per chunk 4.00 / 6.02 / 3.92
+      (31.8M): 0.20 behind at the end (0.62 at 500, 0.27 at 1000). Times not comparable: a game shared the GPU.
 """
 import argparse
 import json
