@@ -76,10 +76,9 @@ class StaticDecoder:
         assert not any(isinstance(b.mlp, MoE) for b in blocks), "no MoE path here yet: decode MoE models eagerly"
         rope, half = a0.rope, a0.head_dim // 2
         assert all(torch.equal(b.attn.rope.cos, rope.cos) for b in blocks), "one RoPE table for every block"
-        # RoPE runs in q / k's dtype there: fp32 after the qk_norm weight (fp32 parameter), else the compute dtype
-        rdt = torch.promote_types(cd, a0.q_norm.weight.dtype) if a0.q_norm is not None else cd
-        self.cos = rope.cos.to(rdt)
-        self.sin = torch.cat([-rope.sin[:, :half], rope.sin[:, half:]], -1).to(rdt)  # rotate_half's sign, for roll
+        # RoPE runs in q / k's dtype there: the compute dtype (blocks._head_norm keeps qk_norm's output in it)
+        self.cos = rope.cos.to(cd)
+        self.sin = torch.cat([-rope.sin[:, :half], rope.sin[:, half:]], -1).to(cd)  # rotate_half's sign, for roll
         H, Hkv, Dh = a0.n_heads, a0.n_kv_heads, a0.head_dim
         heads = torch.cat([torch.arange(H).view(Hkv, self.G).t().reshape(-1), torch.arange(H, H + 2 * Hkv)]).to(dev)
         self.qk_w, self.gate_up, self.lam1 = {}, {}, {}
@@ -95,7 +94,7 @@ class StaticDecoder:
             if a.q_norm is not None:  # v's heads: weight 1 (their norm is computed, never used)
                 assert a.q_norm.eps == a.k_norm.eps
                 self.qk_w[a] = torch.cat([a.q_norm.weight.expand(H, -1), a.k_norm.weight.expand(Hkv, -1),
-                                          torch.ones_like(a.k_norm.weight).expand(Hkv, -1)])
+                                          torch.ones_like(a.k_norm.weight).expand(Hkv, -1)]).detach().to(cd)
         kv = lambda: (torch.zeros(1, a0.n_kv_heads, self.S, a0.head_dim, dtype=cd, device=dev),  # noqa: E731
                       torch.zeros(1, a0.n_kv_heads, self.S, a0.head_dim, dtype=cd, device=dev))
         self.kv = [kv() for _ in model.layers]
@@ -132,7 +131,7 @@ class StaticDecoder:
 
     def _qk_norm(self, a: Attention, qkv: torch.Tensor) -> torch.Tensor:
         """q_norm on the H query heads and k_norm on the H_kv key heads of qkv [B, T, H + 2 H_kv, Dh], in one call
-        (on v's heads too: unused)."""
+        (on v's heads too: unused); blocks._head_norm's rounding, weight in the compute dtype."""
         return F.rms_norm(qkv, (a.head_dim,), eps=a.q_norm.eps) * self.qk_w[a]
 
     @staticmethod
@@ -148,8 +147,9 @@ class StaticDecoder:
         return self.cos.index_select(0, pos)[:, None], self.sin.index_select(0, pos)[:, None], bias.view(-1, self.S)
 
     def _fold_q(self, q: torch.Tensor) -> torch.Tensor:
-        """q [B, T, H, Dh] (heads in (g, j) order) -> [B, H_kv, T*G, Dh], rows t*G + g of KV head j. One copy: the
-        16-bit cast; in fp32 (the cast keeps a strided slice as it is) the reshape, at T > 1. Otherwise views."""
+        """q [B, T, H, Dh] (heads in (g, j) order) -> [B, H_kv, T*G, Dh], rows t*G + g of KV head j. q is in the
+        compute dtype already (qk_norm too: blocks._head_norm), so the one copy is the reshape of the strided slice at
+        T > 1; at T = 1, views."""
         B, T, H, Dh = q.shape
         q = q.to(self.cd, memory_format=torch.contiguous_format).view(B, T, self.G, H // self.G, Dh)
         return q.permute(0, 3, 1, 2, 4).reshape(B, H // self.G, T * self.G, Dh)

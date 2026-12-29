@@ -47,6 +47,7 @@ import torch.nn.functional as F
 from tokenizers import Tokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from kaen.models.blocks import _head_norm  # noqa: E402
 from kaen.models.mtp import MTPLM, _pick, ar_greedy, speculative_greedy  # noqa: E402
 from kaen.models.mtp_graph import StaticDecoder  # noqa: E402
 from kaen.utils.amp import AMP_DTYPES, autocast_dtype  # noqa: E402
@@ -195,7 +196,7 @@ def profile_step(model: MTPLM, N: int, ks: list[int], draft_ids: torch.Tensor | 
             # memory-efficient kernel wants them; RoPE per block) and, in 16 bits, the matmul attention with 16-bit
             # scores (one kernel less, the logits rounded once more)
             qh, kh = qkv[:, :, :H].transpose(1, 2), qkv[:, :, H : H + Hkv].transpose(1, 2)
-            qhn, khn = (a0.q_norm(qh), a0.k_norm(kh)) if qkn else (qh, kh)  # what the old RoPE got
+            qhn, khn = (_head_norm(a0.q_norm, qh), _head_norm(a0.k_norm, kh)) if qkn else (qh, kh)  # the old RoPE's
             sdpa_bias = torch.zeros(T * G, -(-ar.S // 16) * 16, dtype=cd, device=dev)[:, : ar.S].copy_(bias)
             low = {f"baddbmm + softmax + bmm, {str(cd)[6:]} scores": bias.to(cd)} if cd != torch.float32 else {}
             alts = {

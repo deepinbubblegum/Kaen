@@ -122,6 +122,12 @@ class MoE(nn.Module):
             self.load.zero_()
 
 
+def _head_norm(norm: RMSNorm, x: torch.Tensor) -> torch.Tensor:
+    """qk_norm's RMSNorm in x's dtype: the fp32 weight cast down, so q / k (and RoPE on them) stay 16-bit under
+    autocast. With the fp32 weight they came out fp32 (+1.8 ms per block of 32 x 256 tokens on a 3060, vs +0.8)."""
+    return F.rms_norm(x, (x.shape[-1],), eps=norm.eps) * norm.weight.to(x.dtype)
+
+
 class Attention(nn.Module):
     """Multi-head / grouped-query attention with RoPE, optional explicit positions and past KV."""
 
@@ -155,13 +161,13 @@ class Attention(nn.Module):
         B, T, C = x.shape
         H, Hkv, Dh = self.n_heads, self.n_kv_heads, self.head_dim
         q, k, v = self.qkv(x).split([H * Dh, Hkv * Dh, Hkv * Dh], dim=-1)
-        q = q.view(B, T, H, Dh).transpose(1, 2)
-        k = k.view(B, T, Hkv, Dh).transpose(1, 2)
+        q, k = q.view(B, T, H, Dh), k.view(B, T, Hkv, Dh)
+        if self.q_norm is not None:  # before the head transpose: rows contiguous, no copy
+            q, k = _head_norm(self.q_norm, q), _head_norm(self.k_norm, k)
+        q, k = q.transpose(1, 2), k.transpose(1, 2)
         v = v.view(B, T, Hkv, Dh).transpose(1, 2)
         if self.v_lambda is not None:
             v = self.v_lambda[0] * v + self.v_lambda[1] * v1  # 0-dim fp32 x fp16: stays fp16 under autocast
-        if self.q_norm is not None:
-            q, k = self.q_norm(q), self.k_norm(k)
         if position_ids is None:
             position_ids = torch.arange(T, device=x.device)
         q, k = self.rope.rotate(q, position_ids), self.rope.rotate(k, position_ids)

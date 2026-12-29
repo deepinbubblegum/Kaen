@@ -269,8 +269,8 @@ def test_profile_step_times_every_piece(dev, dt, trained, capsys):
     assert set(p["step"]["window(3)"]) == {"k=3"} and set(p["step"]["verify"]) == {"k=1", "k=2", "k=3"}
     Ts = {"T=1", "T=2", "T=3", "T=4"}
     assert list(p["trunk"]) == PARTS and all(set(d) == Ts for d in p["trunk"].values())
-    copies = p["trunk"]["q cast + GQA fold / unfold"]  # timed when it copies: q's cast (fp16), q's slice (T > 1)
-    assert all(copies[f"T={T}"] > 0 for T in (2, 3, 4)) and (copies["T=1"] > 0) == (dt is not None), copies
+    copies = p["trunk"]["q cast + GQA fold / unfold"]  # timed when it copies: q's slice (T > 1); q is already in
+    assert all(copies[f"T={T}"] > 0 for T in (2, 3, 4)) and copies["T=1"] == 0, copies  # the compute dtype
     assert all(p["trunk"]["attention (baddbmm + softmax + bmm)"][T] > 0 for T in Ts)
     alt, low = p["alt"], ["baddbmm + softmax + bmm, float16 scores"] if dt else []
     assert list(alt) == ["SDPA, shared bias (before)", *low, "RoPE per block (before)"]
