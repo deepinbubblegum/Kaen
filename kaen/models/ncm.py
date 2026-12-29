@@ -9,6 +9,12 @@ One model, one stage, the plain next-token loss (docs/superpowers/specs/2026-12-
   confidence (forward 1, gradient into the router), plus x^ -> decoder blocks -> norm -> tied head.
 Training adds the ratio loss that pulls the boundary rate to 1 / chunk. Every output at position t depends on
 tokens <= t only, so its CE is an exact NLL, comparable with an AR model's.
+
+DEV round 27 (T4 x2 fp16, kaen-data-v2, 7161 steps of 32 x 256, seed 1338, qk_norm / lr 4e-3 / decay 0.4): AR
+d384 x 6 (22.0M) 3.8170 in 951 s (0.133 s/step, 1.61 GB) vs this, enc 2 + main 8 + dec 2, chunk 4 (31.8M) 3.9208 in
+1,174 s (0.164 s/step, 2.67 GB): +0.104, val_v2 +0.025 bits per byte (thai +0.017, python +0.051). The gap by step:
+1500 +0.228, 3000 +0.151, 4500 +0.129, 6000 +0.112, 7161 +0.104, so it closes slowly. Tokens per chunk held 3.2-5.9
+in training. A token inside a chunk sees the main blocks' context only up to its chunk's first token.
 """
 from __future__ import annotations
 
