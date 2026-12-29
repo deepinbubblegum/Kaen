@@ -96,8 +96,9 @@ class _LinearCrossEntropy(torch.autograd.Function):
     kept or rebuilt for backward, and backward only rescales the stored gradients.
 
     Under 16-bit autocast all three matmuls (logits, dX, dW) take 16-bit operands, with x and weight cast once
-    per call; log-softmax, the loss and the target's p - 1 are fp32, and dX / dW leave the matmul in fp32 (dW
-    summed over chunks in fp32). Without autocast everything stays in x's dtype.
+    per call; the softmax is written in that dtype (one kernel, fp32 inside), the loss and the target's p - 1 come
+    from it in fp32, and dX / dW leave the matmul in fp32 (dW summed over chunks in fp32). Without autocast
+    everything stays in x's dtype.
 
     ignore: targets of -100 add no loss, no correct count and no gradient (the caller divides by the rest).
     A weight that needs no gradient (a frozen lm_head) skips the dW matmul."""
@@ -111,25 +112,33 @@ class _LinearCrossEntropy(torch.autograd.Function):
             xs, ws = x.to(cd), weight.to(cd)
             grad_x = torch.empty(x.shape, dtype=torch.float32, device=dev)
             grad_w = torch.zeros(weight.shape if need_w else 0, dtype=torch.float32, device=dev)
-            buf = torch.empty(min(chunk, N), V, dtype=cd, device=dev)
             loss = torch.zeros((), dtype=torch.float32, device=dev)
             correct = torch.zeros((), dtype=torch.long, device=dev)
             for i in range(0, N, chunk):
                 xc, tc = xs[i : i + chunk], target[i : i + chunk]
+                rows = torch.arange(len(tc), device=dev)
                 logits = xc @ ws.T
-                correct += (logits.argmax(-1) == tc).sum()  # an ignored -100 never matches
+                top, top_id = logits.max(-1)
+                correct += (top_id == tc).sum()  # an ignored -100 never matches
                 if ignore:
                     valid, tc = tc >= 0, tc.clamp_min(0)
-                logp = torch.log_softmax(logits, -1, dtype=torch.float32)
-                logp_t = logp.gather(1, tc[:, None]).squeeze(1)
+                logit_t = logits.gather(1, tc[:, None]).squeeze(1).float()
+                # One pass in place of an fp32 log-softmax plus exp (~1.6x less memory traffic, ~6% of a 22M step)
+                grad = torch.softmax(logits, -1)
+                del logits
+                # p of the top logit = 1 / sum(exp(logit - top)) >= 1 / V: the log-normalizer is top - log p_top
+                log_p_top = grad.gather(1, top_id[:, None]).squeeze(1).float().log()
+                # d(sum CE) / d logits = softmax - onehot. The target entry p_t - 1 = -(the other entries' sum),
+                # summed in fp32: as exact as each entry even for p_t near 1, where rounding p_t would not be.
+                grad[rows, tc] = 0
+                rest = grad.sum(-1, dtype=torch.float32)
+                grad[rows, tc] = (-rest).to(cd)
+                # log p_t: log1p(-rest) for p_t > 1/2 (exact as rest), else logit_t minus the log-normalizer
+                logp_t = torch.where(rest < 0.5, torch.log1p(-rest), logit_t - top.float() + log_p_top)
                 if ignore:
                     logp_t = logp_t * valid
-                loss -= logp_t.sum()
-                grad = torch.exp(logp, out=buf[: len(tc)])  # softmax, written in the matmul dtype
-                # d(sum CE) / d logits = softmax - onehot; the target entry p_t - 1 = expm1(log p_t), in fp32
-                grad[torch.arange(len(tc), device=dev), tc] = torch.expm1(logp_t).to(cd)
-                if ignore:
                     grad.masked_fill_(~valid[:, None], 0)
+                loss -= logp_t.sum()
                 _mm_f32(grad, ws, grad_x[i : i + chunk])
                 if need_w:
                     _addmm_f32(grad_w, grad.T, xc)

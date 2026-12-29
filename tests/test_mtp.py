@@ -580,6 +580,30 @@ def test_chunked_ce_with_a_frozen_weight_gives_the_same_input_gradient():
     assert torch.equal(*grads)
 
 
+@pytest.mark.parametrize("device, dtype", [("cpu", torch.bfloat16),
+                                           pytest.param("cuda", torch.float16, marks=needs_cuda)])
+def test_chunked_ce_keeps_the_target_gradient_exact_for_confident_tokens(device, dtype):
+    """Under 16-bit autocast the softmax is rounded to 16 bits, but the target's p_t - 1 keeps its relative
+    precision even for p_t near 1 (~1 - 7e-4 here, where rounding p_t itself would lose up to a third of it), and
+    the loss matches fp64. weight = I: the logits are x and dX is the logits' gradient, all exact in 16 bits."""
+    n = 16
+    x = torch.zeros(6, n)
+    t = torch.tensor([0, 1, 2, 3, 4, 5])
+    for i, margin in enumerate([10.0, 8.0, 5.0, 2.0, 0.0, -3.0]):  # target logit over the 15 others at 0
+        x[i, t[i]] = margin
+    ref = torch.log_softmax(x.double(), -1)
+    ref_grad = ref.exp() - F.one_hot(t, n).double()
+    xg, w = x.to(device).requires_grad_(), torch.eye(n, device=device).requires_grad_()
+    with torch.autocast(device, dtype):
+        loss, correct = mtp._custom_loss_correct(xg, w, t.to(device), 4, False)
+    loss.backward()
+    assert correct.item() == 4  # margin 0: a 16-way tie, top is index 0, not 4
+    torch.testing.assert_close(loss.double().cpu(), -ref.gather(1, t[:, None]).sum(), rtol=1e-3, atol=1e-3)
+    got_t, ref_t = xg.grad.cpu().double().gather(1, t[:, None]), ref_grad.gather(1, t[:, None])
+    torch.testing.assert_close(got_t, ref_t, rtol=1e-2, atol=0)
+    torch.testing.assert_close(xg.grad.cpu().double(), ref_grad, rtol=1e-2, atol=1e-6)
+
+
 @pytest.mark.parametrize("depth", [1, 2])
 def test_every_param_gets_a_gradient(depth):
     model = tiny(depth)
