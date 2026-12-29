@@ -1,7 +1,9 @@
-# Kaen MoE ~150M on Kaggle GPU T4 x2: the 2026-12-29 local recipe that matches dense v1 at 4,500 steps 1.6x faster.
+# Kaen MoE ~150M on Kaggle GPU T4 x2: the 2026-12-29/30 local recipe that matches dense v1 at 4,500 steps 1.6x faster,
+# then batch 64 and 3 Newton-Schulz steps for the experts: 1.5x more at equal tokens (1,200-step scale, not yet full length).
 # Same keys as configs/mtp_mini_kaggle_t4x2.yaml (v1, untouched), with:
 # - model: d512 x 8, 8 heads / 2 KV, MoE FFNs (16 experts, top 2): 160.5M params, 39.4M per token;
-# - qk_norm (lets Muon / AdamW take a 2.7x higher lr), lr 4e-3 (min 4e-4), WSD decay over the last 40% of steps.
+# - qk_norm (lets Muon / AdamW take a 2.7x higher lr), lr 4e-3 (min 4e-4), WSD decay over the last 40% of steps;
+# - batch 64 rows (2250 steps = v1's tokens), the experts' Muon with 3 Newton-Schulz steps (2D weights: 5).
 # Local RTX 3060, seed 1338, data/train.bin, full v1 val, 8,192 tokens/step, warmup 15%, bf16:
 #   dense d1024 x 10 (144.3M), v1 recipe     600 steps 4.7681 in 359 s, peak 6.41 GB
 #   dense d1024 x 10, this recipe            400 steps 4.9012 in 252 s
@@ -10,10 +12,15 @@
 #   this MoE, this recipe, fp16 (T4's dtype) 600 steps 4.5258, no step skipped (not yet run on a T4)
 # Twice as long: dense v1 1200 steps 4.2438 in 727 s (5.78 GB); this MoE + recipe 1000 steps 4.2486 in 388 s,
 # 1050 steps 4.2235 in 392 s: 1.85x faster (2.2x at 600 steps).
-# Full length, 4,500 steps (this config as is; dense with v1's): dense v1 3.7142 in 2,607 s (0.579 s/step, 5.78 GB);
+# Full length, 4,500 steps (batch 32, NS 5; dense with v1's): dense v1 3.7142 in 2,607 s (0.579 s/step, 5.78 GB);
 # this MoE + recipe 3.7205 in 1,627 s (0.361 s/step, 4.12 GB). Equal loss (seed noise ~0.01) 1.60x faster, -29% memory;
-# per step MoE trails dense by 0.007 at 1500, 0.025 at 3000, 0.006 at 4500. Not yet run on a T4. Commands as in
-# configs/mtp_mini_kaggle_t4x2.yaml (one run per GPU, or torchrun with train.batch_size=16).
+# per step MoE trails dense by 0.007 at 1500, 0.025 at 3000, 0.006 at 4500. Not yet run on a T4.
+# Where its step went (bf16, 32 rows): fwd+bwd 212 ms, optimizer 136 ms, of which Muon on the 3D experts 128 ms
+# (AdamW on them: 12 ms). Equal tokens (9.8M), warmup 15%:
+#   batch 32 x 1200, NS 5   4.1680 in 434 s (0.361 s/step)
+#   batch 64 x 600,  NS 5   4.1524 in 312 s (0.519)      batch 128 x 300: 4.1901 (and 10.3 GB: past a 3060's 12 GB)
+#   batch 64 x 600,  NS 3   4.1341 in 289 s (0.481)      NS 2: 4.1613 in 278 s | NS 1: 4.2012 | experts on AdamW: 4.2591
+# Commands as in configs/mtp_mini_kaggle_t4x2.yaml (one run per GPU, or torchrun with train.batch_size=32).
 model:
   vocab_size: 32768
   d_model: 512
@@ -46,12 +53,13 @@ data:
 train:
   seed: 1337
   seq_len: 256
-  batch_size: 32                # rows per forward per GPU: 32 x 256 = 8,192 tokens/step (DDP: 16 x 2 GPUs);
+  batch_size: 64                # this recipe (v1: 32): 64 x 256 = 16,384 tokens/step (DDP: 32 x 2 GPUs); halves the
+                                # optimizer step per token (Muon on 138M expert weights)
   grad_accum: 1                 # the batch the lr / WSD settings were tuned at
-  max_steps: 4500               # 0.94 epoch of train.bin (39.2M tokens = 4,764 steps of 32 x 257-token rows)
+  max_steps: 2250               # v1's 4500 steps of tokens: 0.94 epoch of train.bin
   lr: 4.0e-3                    # this recipe (v1: 1.5e-3)
   min_lr: 4.0e-4                # this recipe (v1: 1.5e-4)
-  warmup_steps: 150
+  warmup_steps: 75              # v1's 150 in tokens
   schedule: wsd                 # wsd: constant, then linear to min_lr over the last decay_frac | cosine to min_lr
   decay_frac: 0.4               # this recipe (v1: 0.2)
   weight_decay: 0.1
@@ -64,13 +72,14 @@ train:
   optimizer: muon               # adamw | muon (rounds 12-14: -0.10 to -0.12 on v2-B AR)
   muon_lr: null                 # null = lr
   muon_ns_dtype: fp16           # null = bf16 where native, else fp32 | fp16 (T4: half fp32's overhead, same loss)
+  muon_expert_ns_steps: 3       # this recipe (v1: 5): MoE expert weights' Newton-Schulz steps (5 -> 3: no worse, -38 ms/step)
   mtp_start_frac: 0.0           # AR-then-MTP: AR-only for the first fraction of steps (0.7 lost to D=2 f0.5)
   init_from: ""                 # a checkpoint whose weights start this run (an AR one: MTP modules start fresh)
   freeze_trunk: false           # with init_from: train only the MTP modules
   log_every: 50
-  eval_every: 1500              # full val (1,457 rows; sharded over the GPUs under DDP): 1500, 3000, 4500
-  eval_steps: [2700]            # + the end of the constant-lr phase (WSD decays over steps 2701..4500)
+  eval_every: 750               # full val (1,457 rows; sharded over the GPUs under DDP): 750, 1500, 2250
+  eval_steps: [1350]            # + the end of the constant-lr phase (WSD decays over steps 1351..2250)
   save_steps: []                # extra weights-only ckpt_{step}.pt (also evaluated there; no resume)
-  save_every: 500               # rolling out_dir/ckpt.pt (one file, ~1.4 GB here with optimizer state) for --resume
+  save_every: 250               # rolling out_dir/ckpt.pt (one file, ~1.4 GB here with optimizer state) for --resume
   eval_vocab: 0                 # MTP runs: also val/mtp{k}_sl_* over the top-K train tokens (mtp_vocab wins)
   out_dir: /kaggle/working/checkpoints/kaen_moe150m_t4x2

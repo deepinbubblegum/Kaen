@@ -123,6 +123,12 @@ def test_experts_and_router_on_muon_bias_not_a_parameter():
     blk = model.layers[0].mlp
     assert {id(p) for p in blk.parameters()} <= on_muon
     assert all(b is not blk.bias for b in model.parameters())
+    _, muon3 = make_optimizer(model, {**TC, "optimizer": "muon", "muon_expert_ns_steps": 3})
+    steps = {id(p): g["ns_steps"] for g in muon3.param_groups for p in g["params"]}
+    assert steps.keys() == on_muon and all(steps[id(p)] == (3 if p.dim() == 3 else 5) for p in model.parameters()
+                                           if id(p) in steps)
+    assert steps[id(blk.w_gate)] == 3 and steps[id(blk.router.weight)] == 5
+    assert {g["ns_steps"] for g in muon.param_groups} == {5}  # the default
 
 
 def test_muon_steps_each_stacked_expert_as_its_own_matrix():

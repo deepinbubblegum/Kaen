@@ -112,7 +112,9 @@ class BlockData:
 def make_optimizer(model: torch.nn.Module, tc: dict) -> list[torch.optim.Optimizer]:
     """[AdamW] with weight decay on matrices only; train.optimizer muon: [AdamW, Muon], the 2D weights of the blocks
     (layers.*, mtp.*) on Muon at train.muon_lr (default train.lr), Newton-Schulz in train.muon_ns_dtype (fp16 / bf16
-    / fp32; default ns_dtype_for), tok_emb (= the tied lm_head) and the norms still on AdamW. Params under `mtp.` (MTP heads) get their own groups, marked "mtp" with their weight decay kept in
+    / fp32; default ns_dtype_for), tok_emb (= the tied lm_head) and the norms still on AdamW. MoE's stacked 3D expert
+    weights get train.muon_expert_ns_steps Newton-Schulz steps (default 5; 3 on MoE ~150M: no worse, and their NS is
+    most of the optimizer step). Params under `mtp.` (MTP heads) get their own groups, marked "mtp" with their weight decay kept in
     "wd0", so AR-then-MTP can hold them still (set_mtp_phase)."""
     assert tc.get("optimizer", "adamw") in ("adamw", "muon")
     muon = tc.get("optimizer", "adamw") == "muon"
@@ -133,7 +135,10 @@ def make_optimizer(model: torch.nn.Module, tc: dict) -> list[torch.optim.Optimiz
         ns = tc.get("muon_ns_dtype") or None
         assert ns in (None, "fp16", "bf16", "fp32"), f"train.muon_ns_dtype must be fp16, bf16, fp32 or null, got {ns!r}"
         ns = ns and {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[ns]
-        opts.append(Muon(groups(True), lr=float(tc.get("muon_lr") or tc["lr"]), ns_dtype=ns))
+        steps3 = int(tc.get("muon_expert_ns_steps", 5))  # blocks.MoE's stacked 3D experts: a group of their own
+        mgroups = [{**g, "params": ps, **({"ns_steps": steps3} if d == 3 else {})} for g in groups(True)
+                   for d in (2, 3) if (ps := [p for p in g["params"] if p.dim() == d])]
+        opts.append(Muon(mgroups, lr=float(tc.get("muon_lr") or tc["lr"]), ns_dtype=ns))
     return opts
 
 
@@ -336,7 +341,9 @@ def main():
     opts = make_optimizer(model, tc)  # [AdamW] or [AdamW, Muon]
     opt = opts[0]
     groups = lambda o: " | ".join(f"{'mtp' if g['mtp'] else 'trunk'} wd {g['wd0']}: {len(g['params'])} tensors "  # noqa: E731
-                                  f"{sum(p.numel() for p in g['params']) / 1e6:.2f}M" for g in o.param_groups)
+                                  f"{sum(p.numel() for p in g['params']) / 1e6:.2f}M"
+                                  + (f" (3D, {g['ns_steps']} NS steps)" if g["params"][0].dim() == 3 else "")
+                                  for g in o.param_groups)
     print(f"[optim] AdamW fused={opt.defaults['fused']} | {groups(opt)}")
     if len(opts) > 1:
         print(f"[optim] Muon lr {opts[1].defaults['lr']:.2e} x 0.2 sqrt(max(rows, cols)), Newton-Schulz in "
