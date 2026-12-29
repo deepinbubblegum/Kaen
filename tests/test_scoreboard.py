@@ -23,12 +23,14 @@ from tokenizers import Tokenizer  # noqa: E402
 V = 32768  # tokenizer A's ids
 
 
-def kaen_ckpt(path, depth=0):
+def kaen_ckpt(path, depth=0, **extra):
     torch.manual_seed(0)
-    model = MTPLM(V, 32, 2, 4, 2, max_seq_len=256, mtp_depth=depth)
+    model = MTPLM(V, 32, 2, 4, 2, max_seq_len=256, mtp_depth=depth, **extra)
+    if model.vocab is not None:
+        model.vocab.set_rank(torch.randperm(V))  # not the identity: the checkpoint must carry it
     torch.save({"model": model.state_dict(), "step": 10, "config": {
         "model": {"vocab_size": V, "d_model": 32, "n_layers": 2, "n_heads": 4, "n_kv_heads": 2, "max_seq_len": 256,
-                  "mtp_depth": depth}, "train": {"seq_len": 256, "batch_size": 32}}}, path)
+                  "mtp_depth": depth, **extra}, "train": {"seq_len": 256, "batch_size": 32}}}, path)
     return model
 
 
@@ -83,6 +85,16 @@ def test_kaen_nats_are_its_main_heads_and_the_compute_leaves_out_mtp_heads(tmp_p
     mtp = sum(p.numel() for n, p in model.named_parameters() if n.startswith("mtp."))
     assert total == sum(p.numel() for p in model.parameters()) and used == total - mtp > 0  # tied: lm_head counted
     assert sep == 2 and train == 10 * 32 * 256
+
+
+def test_kaen_adaptive_vocab_nats_and_compute_count_every_table(tmp_path):
+    model = kaen_ckpt(tmp_path / "ckpt.pt", adaptive_cutoffs=[8, 24]).eval()
+    nll, _, _, total, used, _ = sb.kaen_model(str(tmp_path / "ckpt.pt"), TOKJSON, torch.device("cpu"))
+    rows = torch.randint(0, V, (3, 257))
+    with torch.no_grad():
+        lp = model.vocab.log_probs(model.norm(model.trunk(rows[:, :-1])))
+    assert nll(rows) == pytest.approx(-lp.gather(-1, rows[:, 1:, None]).sum().item(), rel=1e-4)
+    assert used == total == sum(p.numel() for p in model.parameters())  # tied tables: all counted as compute
 
 
 def test_hf_nats_and_compute_params(tmp_path):

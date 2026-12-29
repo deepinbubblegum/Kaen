@@ -67,7 +67,7 @@ def generate(model: MTPLM, ids: list[int], max_new: int, eos: int, temperature: 
     gen, cache, out = torch.Generator().manual_seed(seed), KVCache(len(model.layers)), []
     h = model.trunk(torch.tensor([ids], device=device), 0, cache)
     while len(out) < max_new:
-        t = pick(model.lm_head(model.norm(h[0, -1])).cpu(), temperature, top_k, top_p, gen)
+        t = pick(model.out_logits(model.norm(h[0, -1])).cpu(), temperature, top_k, top_p, gen)
         if t == eos:
             break
         out.append(t)

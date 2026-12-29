@@ -307,6 +307,13 @@ def main():
         assert init and depth and not tc.get("mtp_start_frac"), \
             "train.freeze_trunk needs train.init_from, model.mtp_depth > 0 and no train.mtp_start_frac"
         model.freeze_trunk()
+    if model.vocab is not None and not cfg["data"].get("synthetic"):  # ranks by train.bin's counts (synthetic: by id);
+        # init_from / resume then load their own over these
+        counts = token_counts(cfg["data"]["train_bin"], mc["vocab_size"])
+        model.vocab.set_rank(counts)
+        share = [counts[model.vocab.rank.cpu() < c].sum() / counts.sum() for c in model.vocab.bounds[1:]]
+        print(f"[vocab] adaptive clusters {model.vocab.bounds} (dims {[t.embedding_dim for t in model.vocab.tables]}):"
+              f" cumulative {', '.join(f'{s:.1%}' for s in share)} of train tokens")
     if init and not (args.resume and os.path.exists(ckpt_path)):  # resume: its checkpoint holds every weight
         print(load_init(model, init, device))
     kind = f"AR + MTP depth {depth}" if depth else "AR baseline"

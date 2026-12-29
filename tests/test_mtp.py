@@ -604,6 +604,40 @@ def test_chunked_ce_keeps_the_target_gradient_exact_for_confident_tokens(device,
     torch.testing.assert_close(xg.grad.cpu().double(), ref_grad, rtol=1e-2, atol=1e-6)
 
 
+def test_adaptive_vocab_is_an_exact_distribution_with_exact_gradients():
+    """AdaptiveVocab (3 clusters, ids ranked by a shuffled count): log_probs sums to 1 over every token; the model's
+    training loss (chunked CE, grads in forward), its eval loss and the mean -log_probs[target] agree, and so do
+    the gradients of every parameter (training loss vs autograd through log_probs)."""
+    g = torch.Generator().manual_seed(21)
+    kw = dict(vocab_size=V, d_model=32, n_layers=2, n_heads=4, n_kv_heads=2, max_seq_len=64, ce_chunk=16,
+              adaptive_cutoffs=[8, 24], adaptive_div=2, ce_backend="custom_chunked")
+    torch.manual_seed(0)
+    model = MTPLM(**kw)
+    model.vocab.set_rank(torch.randperm(V, generator=g))
+    assert sorted(model.vocab.rank.tolist()) == list(range(V))
+    assert [t.weight.shape for t in model.vocab.tables] == [(8, 32), (16, 16), (V - 24, 8)]
+    ids = torch.randint(0, V, (3, 21), generator=g)
+    loss, acc = model(ids)
+    loss.backward()
+    got = {n: p.grad.clone() for n, p in model.named_parameters()}
+    assert all(v.abs().sum() > 0 for v in got.values()), [n for n, v in got.items() if not v.abs().sum()]
+    model.zero_grad()
+    with torch.no_grad():
+        model.eval()
+        ev_loss, ev_acc = model(ids)
+    lp = model.vocab.log_probs(model.norm(model.trunk(ids[:, :-1])))
+    torch.testing.assert_close(lp.exp().sum(-1), torch.ones(3, 20))
+    ref = -lp.gather(-1, ids[:, 1:, None]).mean()
+    ref.backward()
+    torch.testing.assert_close(loss, ref.detach())
+    torch.testing.assert_close(ev_loss, ref.detach())
+    assert acc == ev_acc
+    for n, p in model.named_parameters():
+        torch.testing.assert_close(got[n], p.grad, rtol=1e-4, atol=1e-6, msg=n)
+    seq = ar_greedy(model, ids[:1, :5], 4)  # decoding reads the same distribution
+    assert seq.shape == (1, 4) and 0 <= seq.min() and seq.max() < V
+
+
 @pytest.mark.parametrize("depth", [1, 2])
 def test_every_param_gets_a_gradient(depth):
     model = tiny(depth)
@@ -899,12 +933,13 @@ def _train(tmp_path, name: str, world: int, batch: int, *extra: str, ok: bool = 
 
 
 @pytest.mark.slow  # trains in subprocesses (~30 s): pytest -m slow, or the Kaggle CPU notebook
-def test_ddp_two_ranks_equal_one_process_with_the_global_batch(tmp_path):
+@pytest.mark.parametrize("extra", [(), ("model.mtp_depth=0", "model.adaptive_cutoffs=[8, 24]")], ids=["mtp", "adaptive"])
+def test_ddp_two_ranks_equal_one_process_with_the_global_batch(tmp_path, extra):
     """2 gloo ranks x 2 rows = 1 process x 4 rows: same rows per step (BlockData slices), averaged gradients,
     the same losses, eval (sharded over ranks, all-reduced) and weights; one metrics file, a checkpoint
-    without DDP's module. prefix."""
-    ck1, rec1, _ = _train(tmp_path, "single", 1, 4)
-    ck2, rec2, log2 = _train(tmp_path, "ddp", 2, 2)
+    without DDP's module. prefix. adaptive: a tail cluster with no target on a rank still syncs (zero grads)."""
+    ck1, rec1, _ = _train(tmp_path, "single", 1, 4, *extra)
+    ck2, rec2, log2 = _train(tmp_path, "ddp", 2, 2, *extra)
     assert "x 2 rank(s)" in log2 and "8 tokens/step" not in log2
     assert [r.keys() for r in rec1] == [r.keys() for r in rec2]  # same records, written once
     for r1, r2 in zip(rec1, rec2):

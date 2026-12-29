@@ -112,7 +112,11 @@ def kaen_model(ckpt: str, tok_path: str, device):
         return model.last["main"][0].item() * rows[:, 1:].numel()  # the mean over the rows' targets
 
     encode = lambda docs: [e.ids for e in tok.encode_batch_fast(docs, add_special_tokens=False)]  # noqa: E731
-    total, used = compute_params(model, model.lm_head.weight, skip="mtp.")
+    total, used = compute_params(model, model.lm_head.weight if model.vocab is None else None, skip="mtp.")
+    if model.vocab is not None:  # AdaptiveVocab: its tables are the tied output head, put back what was taken off
+        # shortcut: counts every cluster's table though a token multiplies by the head's and at most one tail's
+        # (overstates compute, never flatters Kaen); weight each tail by its token share if it ever matters
+        used += sum(t.weight.numel() for t in model.vocab.tables)
     # shortcut: training tokens = steps x batch_size x grad_accum x seq_len, a single-process run (DEV 2lane); a ddp
     # run's batch_size is per rank: x world, which the checkpoint does not record
     return (nll, encode, tok.token_to_id("<|eos|>"), total, used,

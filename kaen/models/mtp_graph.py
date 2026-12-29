@@ -57,6 +57,7 @@ class StaticDecoder:
                  repetition_penalty: float = 1.0, draft_vocab: torch.Tensor | None = None,
                  dtype: torch.dtype | None = None, cuda_graph: bool | None = None, max_len: int | None = None):
         self.m, self.N, self.pen = model, max_new, repetition_penalty
+        assert model.vocab is None, "no AdaptiveVocab path here yet: decode adaptive_cutoffs models eagerly (ar_greedy)"
         dev = self.dev = model.lm_head.weight.device
         self.graph = dev.type == "cuda" if cuda_graph is None else cuda_graph
         assert not self.graph or dev.type == "cuda", "CUDA graphs need the model on CUDA"

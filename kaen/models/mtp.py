@@ -24,6 +24,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from ..utils.kv_cache import KVCache
+from .adaptive import AdaptiveVocab
 from .blocks import RMSNorm, TransformerBlock
 
 
@@ -91,8 +92,8 @@ def _addmm_f32(acc: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> None:
 
 
 class _LinearCrossEntropy(torch.autograd.Function):
-    """Sum CE of F.linear(x, weight) vs target (+ count of correct argmaxes) whose gradients for x and weight
-    are computed chunk by chunk inside forward: VRAM holds one [chunk, V] logits block at a time, nothing is
+    """Sum CE of F.linear(x, weight) vs target (+ whether each row's argmax is its target) whose gradients for x and
+    weight are computed chunk by chunk inside forward: VRAM holds one [chunk, V] logits block at a time, nothing is
     kept or rebuilt for backward, and backward only rescales the stored gradients.
 
     Under 16-bit autocast all three matmuls (logits, dX, dW) take 16-bit operands, with x and weight cast once
@@ -100,7 +101,7 @@ class _LinearCrossEntropy(torch.autograd.Function):
     from it in fp32, and dX / dW leave the matmul in fp32 (dW summed over chunks in fp32). Without autocast
     everything stays in x's dtype.
 
-    ignore: targets of -100 add no loss, no correct count and no gradient (the caller divides by the rest).
+    ignore: targets of -100 add no loss, no hit and no gradient (the caller divides by the rest).
     A weight that needs no gradient (a frozen lm_head) skips the dW matmul."""
 
     @staticmethod
@@ -113,13 +114,13 @@ class _LinearCrossEntropy(torch.autograd.Function):
             grad_x = torch.empty(x.shape, dtype=torch.float32, device=dev)
             grad_w = torch.zeros(weight.shape if need_w else 0, dtype=torch.float32, device=dev)
             loss = torch.zeros((), dtype=torch.float32, device=dev)
-            correct = torch.zeros((), dtype=torch.long, device=dev)
+            hits = torch.empty(N, dtype=torch.bool, device=dev)
             for i in range(0, N, chunk):
                 xc, tc = xs[i : i + chunk], target[i : i + chunk]
                 rows = torch.arange(len(tc), device=dev)
                 logits = xc @ ws.T
                 top, top_id = logits.max(-1)
-                correct += (top_id == tc).sum()  # an ignored -100 never matches
+                hits[i : i + chunk] = top_id == tc  # an ignored -100 never matches
                 if ignore:
                     valid, tc = tc >= 0, tc.clamp_min(0)
                 logit_t = logits.gather(1, tc[:, None]).squeeze(1).float()
@@ -144,11 +145,11 @@ class _LinearCrossEntropy(torch.autograd.Function):
                     _addmm_f32(grad_w, grad.T, xc)
         ctx.save_for_backward(grad_x, grad_w)
         ctx.dtypes = x.dtype, weight.dtype
-        ctx.mark_non_differentiable(correct)
-        return loss, correct
+        ctx.mark_non_differentiable(hits)
+        return loss, hits
 
     @staticmethod
-    def backward(ctx, grad_loss, _grad_correct):
+    def backward(ctx, grad_loss, _grad_hits):
         grad_x, grad_w = ctx.saved_tensors
         x_dtype, w_dtype = ctx.dtypes
         grad_w = (grad_w * grad_loss).to(w_dtype) if ctx.needs_input_grad[1] else None
@@ -179,9 +180,28 @@ CE_BACKENDS = ("auto", "liger", "custom_chunked", "plain")
 
 
 @torch.compiler.disable  # traced by torch.compile (torch 2.11) its gradients came out all zero: keep it eager
+def _custom_loss_hits(x: torch.Tensor, weight: torch.Tensor, target: torch.Tensor, chunk: int,
+                      ignore: bool = False):
+    """(sum CE, hit per row) with the chunked CE's gradients."""
+    return _LinearCrossEntropy.apply(x, weight, target, chunk, ignore)
+
+
 def _custom_loss_correct(x: torch.Tensor, weight: torch.Tensor, target: torch.Tensor, chunk: int,
                          ignore: bool = False):
-    return _LinearCrossEntropy.apply(x, weight, target, chunk, ignore)
+    loss, hits = _custom_loss_hits(x, weight, target, chunk, ignore)
+    return loss, hits.sum()
+
+
+def _part_loss(x: torch.Tensor, weight: torch.Tensor, target: torch.Tensor, chunk: int):
+    """(sum CE, hit per row): the chunked CE with grad, else plain CE `chunk` rows at a time (AdaptiveVocab)."""
+    if torch.is_grad_enabled() and chunk:
+        return _custom_loss_hits(x, weight, target, chunk)
+    loss, hits, step = 0, [], chunk or len(target) or 1
+    for i in range(0, len(target), step):
+        logits, tc = F.linear(x[i : i + step], weight).float(), target[i : i + step]
+        loss = loss + F.cross_entropy(logits, tc, reduction="sum")
+        hits.append(logits.argmax(-1) == tc)
+    return loss, torch.cat(hits) if hits else target.new_zeros(0, dtype=torch.bool)
 
 
 class MTPModule(nn.Module):
@@ -204,9 +224,13 @@ class MTPLM(nn.Module):
                  ce_chunk: int = 2048, qk_norm: bool = False, grad_checkpoint: bool = False,
                  ce_backend: str = "auto", mtp_ce_frac: float = 1.0, scaled_residual_init: bool = False,
                  mtp_vocab: int = 0, value_residual: bool = False, moe_experts: int = 0, moe_top_k: int = 2,
-                 moe_hidden: int = 0):
+                 moe_hidden: int = 0, adaptive_cutoffs: list[int] | None = None, adaptive_div: int = 2):
         super().__init__()
-        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        # adaptive_cutoffs: AdaptiveVocab (frequency clusters, tied) in place of tok_emb / lm_head. AR only for now:
+        # the MTP heads, the shortlist and StaticDecoder read lm_head.
+        assert not adaptive_cutoffs or (tie_weights and not mtp_depth), "adaptive_cutoffs: tied weights, mtp_depth 0"
+        self.vocab_size = vocab_size
+        self.tok_emb = None if adaptive_cutoffs else nn.Embedding(vocab_size, d_model)
         # value_residual: trunk blocks 1.. mix block 0's values in (learned v_lambda per block); MTP modules don't.
         # moe_experts > 0: trunk blocks use blocks.MoE (moe_top_k experts per token, hidden moe_hidden; 0 = the dense
         # hidden // moe_top_k, the dense FLOPs per token); MTP modules stay dense
@@ -214,10 +238,11 @@ class MTPLM(nn.Module):
         self.layers = nn.ModuleList(TransformerBlock(d_model, n_heads, 0.0, max_seq_len, n_kv_heads, qk_norm,
                                                      value_residual and l > 0, moe) for l in range(n_layers))
         self.norm = RMSNorm(d_model)
-        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        self.lm_head = None if adaptive_cutoffs else nn.Linear(d_model, vocab_size, bias=False)
         _init_weights(self)
-        if tie_weights:
+        if tie_weights and not adaptive_cutoffs:
             self.lm_head.weight = self.tok_emb.weight
+        self.vocab = AdaptiveVocab(vocab_size, d_model, adaptive_cutoffs, adaptive_div) if adaptive_cutoffs else None
         # Built after the trunk's init, so with the same seed the trunk starts identical to the AR baseline.
         self.mtp = nn.ModuleList(MTPModule(d_model, n_heads, n_kv_heads, max_seq_len, qk_norm)
                                  for _ in range(mtp_depth))
@@ -249,13 +274,21 @@ class MTPLM(nn.Module):
         self.register_buffer("vocab_ids", None, persistent=False)  # set_shortlist(); not in checkpoints
         self.register_buffer("vocab_remap", None, persistent=False)
         self.grad_checkpoint = grad_checkpoint  # recompute trunk blocks in backward (training only)
-        assert self.lm_head.bias is None
+        assert self.lm_head is None or self.lm_head.bias is None
         self.last: dict = {}  # per-head (loss, acc) of the last forward, detached
 
     def trunk(self, ids: torch.Tensor, start: int = 0, cache: KVCache | None = None) -> torch.Tensor:
         """Main-model hidden h^0 (before the final norm) for ids at positions start.."""
         ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
-        return causal_step(self.layers, self.tok_emb(ids), start, cache, ckpt)
+        return causal_step(self.layers, self.embed(ids), start, cache, ckpt)
+
+    def embed(self, ids: torch.Tensor) -> torch.Tensor:
+        return self.vocab.embed(ids) if self.vocab is not None else self.tok_emb(ids)
+
+    def out_logits(self, x: torch.Tensor) -> torch.Tensor:
+        """Next-token scores [.., V] of x after the final norm: lm_head's logits, or AdaptiveVocab's log-probabilities
+        (the same argmax / softmax)."""
+        return self.vocab.log_probs(x) if self.vocab is not None else self.lm_head(x)
 
     def freeze_trunk(self) -> None:
         """Train only the MTP modules on a trained trunk (AR-then-MTP from an AR checkpoint). Every other parameter
@@ -302,6 +335,9 @@ class MTPLM(nn.Module):
             keep = torch.randperm(len(target), device=h.device)[: max(1, round(len(target) * frac))]
             h, target = h[keep], target[keep]
         x = norm(h)
+        if self.vocab is not None:  # its own CE: the head for every row, a tail cluster for its rows only
+            loss, hits = self.vocab.loss(x, target, self.ce_chunk, _part_loss)
+            return loss / len(target), hits.float().mean()
         weight, n = self.lm_head.weight, len(target)
         if shortlist:  # weight[ids]: index_select, whose backward adds each row's gradient into lm_head.weight
             weight, target = weight[self.vocab_ids], self.vocab_remap[target]
@@ -360,13 +396,13 @@ def _seen(tokens: torch.Tensor, vocab: int) -> torch.Tensor:
 def ar_greedy(model: MTPLM, prompt: torch.Tensor, max_new: int, repetition_penalty: float = 1.0) -> torch.Tensor:
     """Plain KV-cached greedy decoding with the main model. prompt [1, P] -> [1, max_new] (no EOS stop).
     repetition_penalty != 1 penalizes every token already in the prompt or the output."""
-    V = model.lm_head.out_features
+    V = model.vocab_size
     cache, seen = KVCache(len(model.layers)), _seen(prompt, V)
     h = model.trunk(prompt, 0, cache)
-    out = [_pick(model.lm_head(model.norm(h[:, -1:])), seen, repetition_penalty)]
+    out = [_pick(model.out_logits(model.norm(h[:, -1:])), seen, repetition_penalty)]
     for _ in range(max_new - 1):
         seen = seen.index_fill(0, out[-1].flatten(), True)
-        out.append(_pick(model.lm_head(model.norm(model.trunk(out[-1], len(cache), cache))), seen,
+        out.append(_pick(model.out_logits(model.norm(model.trunk(out[-1], len(cache), cache))), seen,
                          repetition_penalty))
     return torch.cat(out, dim=1)
 
