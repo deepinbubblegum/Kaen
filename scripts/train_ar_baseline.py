@@ -1,5 +1,6 @@
 """Kaen's trainer: a causal LM (kaen/models/mtp.py MTPLM). model.mtp_depth: D adds DeepSeek-V3 style sequential
 MTP heads (t+2 .. t+1+D); loss = main + model.mtp_lambda * mean(MTP losses). mtp_depth 0 = plain AR baseline.
+model.ncm_chunk > 0: the hierarchical next-concept model instead (kaen/models/ncm.py, build_model).
 
 Usage:
     python scripts/train_ar_baseline.py --config configs/ar_baseline_mini.yaml
@@ -25,9 +26,23 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from kaen.models.blocks import MoE  # noqa: E402
 from kaen.models.mtp import MTPLM  # noqa: E402
+from kaen.models.ncm import HierarchicalNCM  # noqa: E402
 from kaen.utils.amp import autocast_dtype  # noqa: E402
 from kaen.utils.muon import Muon  # noqa: E402
 from kaen.utils.shortlist import frequency_shortlist, token_counts  # noqa: E402
+
+
+def build_model(mc: dict) -> nn.Module:
+    """The model of a config's model section: MTPLM, or with model.ncm_chunk > 0 HierarchicalNCM (ncm_enc encoder
+    blocks and ncm_dec decoder blocks over tokens, n_layers main blocks over chunks of ~ncm_chunk tokens)."""
+    if not mc.get("ncm_chunk"):
+        return MTPLM(**mc)
+    off = [k for k in ("mtp_depth", "moe_experts", "adaptive_cutoffs", "value_residual", "scaled_residual_init")
+           if mc.get(k)]
+    assert not off, f"model.ncm_chunk: set {off} to 0 / null / false (not in HierarchicalNCM)"
+    return HierarchicalNCM(mc["vocab_size"], mc["d_model"], mc["n_heads"], mc["n_kv_heads"], mc["ncm_enc"],
+                           mc["n_layers"], mc["ncm_dec"], mc["ncm_chunk"], max_seq_len=mc["max_seq_len"],
+                           qk_norm=mc.get("qk_norm", False), ce_chunk=mc.get("ce_chunk", 2048))
 
 
 def load_config(path: str, overrides: list[str]) -> dict:
@@ -252,6 +267,8 @@ def evaluate(model: nn.Module, data: BlockData, tc: dict, amp) -> dict:
             pre = "val/" if name == "main" else f"val/{name}_"
             sums[pre + "loss"] = sums.get(pre + "loss", 0.0) + pl.item() * len(ids)
             sums[pre + "acc"] = sums.get(pre + "acc", 0.0) + pa.item() * len(ids)
+        for name, v in getattr(model, "stats", {}).items():  # HierarchicalNCM: val/tokens_per_chunk
+            sums["val/" + name] = sums.get("val/" + name, 0.0) + v.item() * len(ids)
     model.train()
     n = sum(len(ids) for ids in batches)
     if world > 1:
@@ -302,7 +319,7 @@ def main():
         print("[amp] WARNING: bf16 is emulated on this GPU (slow); amp_dtype auto / fp16 uses fp16 + GradScaler")
     torch.backends.cuda.matmul.allow_tf32 = True
 
-    model = MTPLM(**mc).to(device)
+    model = build_model(mc).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     moes = [m for m in model.modules() if isinstance(m, MoE)]
     depth = mc.get("mtp_depth", 0)
@@ -312,7 +329,7 @@ def main():
         assert init and depth and not tc.get("mtp_start_frac"), \
             "train.freeze_trunk needs train.init_from, model.mtp_depth > 0 and no train.mtp_start_frac"
         model.freeze_trunk()
-    if model.vocab is not None and not cfg["data"].get("synthetic"):  # ranks by train.bin's counts (synthetic: by id);
+    if getattr(model, "vocab", None) is not None and not cfg["data"].get("synthetic"):  # ranks by train.bin's counts (synthetic: by id);
         # init_from / resume then load their own over these
         counts = token_counts(cfg["data"]["train_bin"], mc["vocab_size"])
         model.vocab.set_rank(counts)
@@ -322,6 +339,9 @@ def main():
     if init and not (args.resume and os.path.exists(ckpt_path)):  # resume: its checkpoint holds every weight
         print(load_init(model, init, device))
     kind = f"AR + MTP depth {depth}" if depth else "AR baseline"
+    if mc.get("ncm_chunk"):
+        kind = (f"NCM ({mc['ncm_enc']} encoder + {mc['n_layers']} main blocks over chunks of ~{mc['ncm_chunk']} "
+                f"tokens + {mc['ncm_dec']} decoder)")
     amp_desc = {None: "fp32", torch.bfloat16: "bf16", torch.float16: "fp16 + GradScaler"}[amp_dtype]
     train_n = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"[model] {kind} {n_params / 1e6:.2f}M params" + (f" ({train_n / 1e6:.2f}M trained: trunk frozen)"
@@ -441,6 +461,7 @@ def main():
             mem = f" | peak {torch.cuda.max_memory_allocated() / 2**30:.1f}/{torch.cuda.max_memory_reserved() / 2**30:.1f}G" \
                 if device.type == "cuda" else ""  # allocated / reserved by PyTorch since start (this rank)
             amp_s = f" | scale {scaler.get_scale():.0f}" if scaler.is_enabled() else ""
+            heads += "".join(f" | {n} {v.item():.2f}" for n, v in getattr(model, "stats", {}).items())
             print(f"step {step:6d} | loss {rec['train/loss']:.4f} | acc {rec['train/acc']:.3f}{heads} "
                   f"| gnorm {rec['grad_norm']:.2f} | lr {scheds[0].get_last_lr()[0]:.2e}{amp_s} | {dt:.1f}s{mem}")
             metrics_file.write(json.dumps(rec) + "\n")
@@ -454,7 +475,8 @@ def main():
                 t_eval = time.time()
                 m = evaluate(model, val_data, tc, amp)
                 print(f"  eval | loss {m['val/loss']:.4f} | acc {m['val/acc']:.3f} | train time {train_time:.1f}s "
-                      f"| eval {time.time() - t_eval:.1f}s")
+                      f"| eval {time.time() - t_eval:.1f}s"
+                      + (f" | tokens per chunk {m['val/tokens_per_chunk']:.2f}" if "val/tokens_per_chunk" in m else ""))
                 for k in range(1, depth + 1):
                     if f"val/mtp{k}_loss" not in m:  # AR-only phase: MTP heads not run
                         continue
@@ -476,7 +498,8 @@ def main():
         print(f"[time] step {first} (compile + warmup) {marks[first] - t_start:.1f}s | steady {steady / (N - W):.3f} "
               f"s/step over steps {W + 1}..{N} | {tok_step * (N - W) / steady:,.0f} tok/s")
     print(f"[time] training wall-clock (eval excluded) {train_time:.1f}s for steps {first}..{N}")
-    lam = [(l, b.attn.v_lambda.tolist()) for l, b in enumerate(model.layers) if b.attn.v_lambda is not None]
+    lam = [(l, b.attn.v_lambda.tolist()) for l, b in enumerate(model.layers) if b.attn.v_lambda is not None] \
+        if isinstance(model, MTPLM) else []  # HierarchicalNCM: no value residual, its layers a ModuleDict
     if lam:  # how much each block leans on block 0's values
         print("[value residual] v_lambda (own v / v1) per block: " + " | ".join(f"{l} {a:.3f}/{b:.3f}" for l, (a, b) in lam))
     if moes:  # how hard load balancing had to push: a wide spread = a router that favours some experts

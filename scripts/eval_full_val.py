@@ -1,7 +1,8 @@
-"""Val loss / acc of MTPLM checkpoints on every val row (no sampling noise), for the main head and each MTP head:
-the same evaluate() train_ar_baseline.py runs during training. Also bits per byte of the main head (comparable across
-tokenizers): loss x target tokens / (their bytes of text x ln 2), bytes from --tokenizer. With --sources also each
-source's text bytes (all its tokens): the same for one text in any tokenizer, so two lanes' val_v2.bin can be checked.
+"""Val loss / acc of trainer checkpoints (MTPLM, or HierarchicalNCM: build_model) on every val row (no sampling
+noise), for the main head and each MTP head: the same evaluate() train_ar_baseline.py runs during training. Also
+bits per byte of the main head (comparable across tokenizers): loss x target tokens / (their bytes of text x ln 2),
+bytes from --tokenizer. With --sources also each source's text bytes (all its tokens): the same for one text in
+any tokenizer, so two lanes' val_v2.bin can be checked.
 
     python scripts/eval_full_val.py checkpoints/mtp_mini_1500/ckpt.pt checkpoints/ar_mini_1500/ckpt.pt
     python scripts/eval_full_val.py ckpt.pt --sources /kaggle/input/kaen-data-v2 --json sources.json  # per source
@@ -21,10 +22,9 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from kaen.models.mtp import MTPLM  # noqa: E402
 from kaen.utils.amp import AMP_DTYPES, autocast_dtype  # noqa: E402
 from inspect_tokenizer import token_lengths  # noqa: E402
-from train_ar_baseline import BlockData, evaluate, source_rows, strip_prefix  # noqa: E402
+from train_ar_baseline import BlockData, build_model, evaluate, source_rows, strip_prefix  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -105,7 +105,7 @@ def main():
     for path in args.ckpts:
         ck = torch.load(path, map_location="cpu", weights_only=False)
         cfg, tc = ck["config"], ck["config"]["train"]
-        model = MTPLM(**cfg["model"])
+        model = build_model(cfg["model"])
         model.load_state_dict(strip_prefix(ck["model"]))
         model.to(device).eval()
         sets = (source_rows(os.path.join(args.sources, "val_v2.bin"), tc["seq_len"] + 1) if args.sources else

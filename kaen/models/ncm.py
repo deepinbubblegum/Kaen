@@ -44,7 +44,7 @@ class HierarchicalNCM(nn.Module):
         self.lm_head.weight = self.tok_emb.weight
         with torch.no_grad():  # q = k = x^ at init (H-Net): p_t starts from how much x^ changes between neighbours
             self.layers["router"].weight.copy_(torch.eye(d_model).repeat(2, 1))
-        self.chunk, self.ratio_weight, self.ce_chunk, self.last = chunk, ratio_weight, ce_chunk, {}
+        self.chunk, self.ratio_weight, self.ce_chunk, self.last, self.stats = chunk, ratio_weight, ce_chunk, {}, {}
 
     def _trunk(self, x: torch.Tensor, boundary: torch.Tensor | None = None):
         """x [B, T] -> (normed decoder output [B, T, d], p [B, T] fp32, boundaries [B, T] bool). boundary: forced
@@ -85,10 +85,11 @@ class HierarchicalNCM(nn.Module):
 
     def forward(self, ids: torch.Tensor, boundary: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """ids [B, T + 1] -> (CE + ratio_weight * ratio loss in training, the CE alone in eval; accuracy).
-        self.last: detached ce, ratio and chunk_len (mean tokens per chunk)."""
+        As MTPLM: self.last = {"main": (CE, accuracy)} (the trainer's evaluate); self.stats = {"tokens_per_chunk"}."""
         target = ids[:, 1:].flatten()
         h, p, b = self._trunk(ids[:, :-1], boundary)
         loss, hits = _part_loss(h.flatten(0, 1), self.lm_head.weight, target, self.ce_chunk)
         ce, ratio = loss / len(target), ratio_loss(b.float().mean(), p.mean(), self.chunk)
-        self.last = {"ce": ce.detach(), "ratio": ratio.detach(), "chunk_len": b.numel() / b.sum()}
-        return (ce + self.ratio_weight * ratio if self.training else ce), hits.float().mean()
+        acc = hits.float().mean()
+        self.last, self.stats = {"main": (ce.detach(), acc.detach())}, {"tokens_per_chunk": b.numel() / b.sum()}
+        return (ce + self.ratio_weight * ratio if self.training else ce), acc

@@ -129,7 +129,7 @@ def main():
             run, n_run = 0.0, 0
             print(f"step {step:5d} | epoch {rec['epoch']:6.1f} | train {rec['train']:.4f} | val {v:.4f} "
                   f"({math.exp(v):,.0f} ppl) | {rec['time']:.0f}s"
-                  + (f" | val tokens per chunk {model.last['chunk_len']:.2f}" if args.objective == "ncm" else ""),
+                  + (f" | val tokens per chunk {model.stats['tokens_per_chunk']:.2f}" if args.objective == "ncm" else ""),
                   flush=True)
     best = min(log, key=lambda r: r["val"])
     print(f"[probe] {args.objective}: best val {best['val']:.4f} at step {best['step']} (epoch {best['epoch']:.1f})")

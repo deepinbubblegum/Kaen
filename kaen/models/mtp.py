@@ -224,8 +224,11 @@ class MTPLM(nn.Module):
                  ce_chunk: int = 2048, qk_norm: bool = False, grad_checkpoint: bool = False,
                  ce_backend: str = "auto", mtp_ce_frac: float = 1.0, scaled_residual_init: bool = False,
                  mtp_vocab: int = 0, value_residual: bool = False, moe_experts: int = 0, moe_top_k: int = 2,
-                 moe_hidden: int = 0, adaptive_cutoffs: list[int] | None = None, adaptive_div: int = 2):
+                 moe_hidden: int = 0, adaptive_cutoffs: list[int] | None = None, adaptive_div: int = 2,
+                 ncm_chunk: int = 0, ncm_enc: int = 2, ncm_dec: int = 2):
         super().__init__()
+        # ncm_*: the trainer's switch to kaen/models/ncm.py, in every config's model section (MTPLM(**config) works)
+        assert not ncm_chunk, "model.ncm_chunk > 0 is a HierarchicalNCM: build it with train_ar_baseline.build_model"
         # adaptive_cutoffs: AdaptiveVocab (frequency clusters, tied) in place of tok_emb / lm_head. AR only for now:
         # the MTP heads, the shortlist and StaticDecoder read lm_head.
         assert not adaptive_cutoffs or (tie_weights and not mtp_depth), "adaptive_cutoffs: tied weights, mtp_depth 0"
