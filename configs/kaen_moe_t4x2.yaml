@@ -1,7 +1,11 @@
-# Kaen MoE on Kaggle GPU T4 x2 (2026-12-29/30, local RTX 3060 measurements; not yet run on a T4). Its steps, each
-# measured at equal tokens against the one before: MoE 16 experts + qk_norm / lr 4e-3 / decay 0.4 matched dense v1 at
-# full length 1.60x faster; then batch 64 and 3 Newton-Schulz steps for the experts (1.5x), gate | up as one matmul
-# (1.04x), then 8 experts in place of 16 (1.14x). Together ~2.9x dense v1 if the shorter checks hold at full length.
+# Kaen MoE on Kaggle GPU T4 x2. On a T4 (DEV round 26, c82f481, fp16, kaen-data-v2, seed 1338, equal tokens) against
+# dense v1 at ~150M (d1024 x 10, v1 recipe, 4500 steps of 32 rows): this config's 2250 steps of 64 rows reached val
+# 3.6554 vs 3.7601 (-0.105) in 1,240 s vs 3,296 s of training (2.66x the tok/s: 29,796 vs 11,188), val_v2 0.9056 vs
+# 0.9285 bits per byte (english -0.028, python -0.046, thai -0.021, thai_web -0.011), peak 5.28 vs 5.78 GB, no fp16
+# step skipped: a lower loss in 38% of the time (equal loss would come sooner: not measured; locally chained ~2.9x).
+# Its steps (2026-12-29/30, local RTX 3060), each measured at equal tokens against the one before: MoE 16 experts +
+# qk_norm / lr 4e-3 / decay 0.4 matched dense v1 at full length 1.60x faster; then batch 64 and 3 Newton-Schulz steps
+# for the experts (1.5x), gate | up as one matmul (1.04x), then 8 experts in place of 16 (1.14x).
 # Same keys as configs/mtp_mini_kaggle_t4x2.yaml (v1, untouched), with:
 # - model: d512 x 8, 8 heads / 2 KV, qk_norm, MoE FFNs (8 experts, top 2, hidden 688): 91.3M params, 39.4M per token;
 # - lr 4e-3 (min 4e-4), WSD decay over the last 40% of steps;
