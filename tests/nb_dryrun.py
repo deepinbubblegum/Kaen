@@ -1113,17 +1113,20 @@ assert re.search(r"\ngpu1  \|   \d\.\d{4} \| [+-]\d\.\d{4} \| +2250 \|", txt), t
 assert "DEV 2lane gpu1: v1 2250 steps | --set " in txt and "\ncontrol " not in txt, txt
 assert d26["bench"] == {} and d26["inputs"] == {}, d26
 
-print("\n================ DEV 2lane, the Settings defaults (round 27: AR | hierarchical NCM at 22M, on kaen-data-v2) ================")
+print("\n================ DEV 2lane, round 27 (AR | hierarchical NCM at 22M, on kaen-data-v2) ================")
+recipe = ["model.qk_norm=true", "train.lr=4e-3", "train.min_lr=4e-4", "train.decay_frac=0.4"]
+r27_0, r27_1 = recipe, recipe + ["model.value_residual=false", "model.ncm_chunk=4", "model.n_layers=8"]
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    d27 = phase("DEV", f'DATASETS = {{"v2": "{V2}"}}\nTOKENIZERS = {{"v2": "{TOK_A}"}}', base=None)  # the Settings as they are
+    d27 = phase("DEV", f'DATASETS = {{"v2": "{V2}"}}\nTOKENIZERS = {{"v2": "{TOK_A}"}}\nDEV_N = 7161\n'
+                f'DEV_CFG = "configs/mtp_mini_kaggle_t4x2.yaml"\nV1 = {V1!r}\nDEV_GPU0_ARGS = V1 + {r27_0!r}\n'
+                f'DEV_GPU1_ARGS = V1 + {r27_1!r}', base=False)  # round 27's Settings
 print(buf.getvalue())
 c, txt = dict(CMDS), buf.getvalue()
 assert LANES[-2:] == [{"0": ["gpu0", "gpu0_sources"], "1": ["gpu1", "gpu1_sources"]}, {}], LANES[-2:]  # both AR: no bench
 assert all(d27["status"].values()) and len(c) == 4, (sorted(c), d27["status"])
-recipe = ["model.qk_norm=true", "train.lr=4e-3", "train.min_lr=4e-4", "train.decay_frac=0.4"]
-for n, a in (("gpu0", recipe), ("gpu1", recipe + ["model.value_residual=false", "model.ncm_chunk=4", "model.n_layers=8"])):
+for n, a in (("gpu0", r27_0), ("gpu1", r27_1)):
     assert last(c[n], "data.train_bin") == "data.train_bin=/x/train.bin" and c[n][-len(a) - 2:] == V1 + a, c[n]
     assert last(c[n], "train.max_steps") == "train.max_steps=7161" and TIMEOUTS[n] == 3 * 7161, (c[n], TIMEOUTS[n])
     assert c[f"{n}_sources"][3:7] == ["--sources", V2, "--tokenizer", TOK_A], c[f"{n}_sources"]
@@ -1131,4 +1134,23 @@ assert not any(x.startswith("model.ncm") for x in c["gpu0"]), c["gpu0"]  # gpu0:
 assert re.search(r"\ngpu1  \|   \d\.\d{4} \| [+-]\d\.\d{4} \| +7161 \|", txt), txt  # "- AR": the final evals, equal tokens
 assert "DEV 2lane gpu1: v1 7161 steps | --set " in txt and "\ncontrol " not in txt, txt
 assert d27["bench"] == {} and d27["inputs"] == {}, d27
+
+print("\n================ DEV 2lane, the Settings defaults (round 28: NCM chunk 2 | NCM chunk 4 + 4 decoder blocks, 22M) ================")
+CMDS.clear()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    d28 = phase("DEV", f'DATASETS = {{"v2": "{V2}"}}\nTOKENIZERS = {{"v2": "{TOK_A}"}}', base=None)  # the Settings as they are
+print(buf.getvalue())
+c, txt = dict(CMDS), buf.getvalue()
+assert LANES[-2:] == [{"0": ["gpu0", "gpu0_sources"], "1": ["gpu1", "gpu1_sources"]}, {}], LANES[-2:]  # NCM: no MTP bench
+assert all(d28["status"].values()) and len(c) == 4, (sorted(c), d28["status"])
+ncm = recipe + ["model.value_residual=false", "model.n_layers=8"]
+for n, a in (("gpu0", ncm + ["model.ncm_chunk=2"]), ("gpu1", ncm + ["model.ncm_chunk=4", "model.ncm_dec=4"])):
+    assert last(c[n], "data.train_bin") == "data.train_bin=/x/train.bin" and c[n][-len(a) - 2:] == V1 + a, c[n]
+    assert last(c[n], "train.max_steps") == "train.max_steps=7161" and TIMEOUTS[n] == 3 * 7161, (c[n], TIMEOUTS[n])
+    assert c[f"{n}_sources"][3:7] == ["--sources", V2, "--tokenizer", TOK_A], c[f"{n}_sources"]
+assert re.search(r"\ngpu1  \|   \d\.\d{4} \| [+-]\d\.\d{4} \| +7161 \|", txt), txt  # gpu1 - gpu0 (both "AR" to the harness)
+assert "DEV 2lane gpu0: v1 7161 steps | --set " in txt and "\ncontrol " not in txt, txt
+assert d28["bench"] == {} and d28["inputs"] == {}, d28
+
 print("\nDRY RUN OK")
