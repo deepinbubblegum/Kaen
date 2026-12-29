@@ -15,7 +15,7 @@ cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
 settings, setup, _env, phase_cell = cells
 helpers = setup[setup.index('CFG = "configs'):]
 OUT = tempfile.mkdtemp().replace("\\", "/")
-FAIL_GRAPH, CMDS, FAIL, LANES = set(), [], set(), []  # LANES: {gpu: job names} of every lanes() call  # FAIL: "liger" (not installable) / "compile" (Inductor crashes)  # amp dtypes whose CUDA graph smoke test crashes; every command run
+FAIL_GRAPH, CMDS, FAIL, LANES, TIMEOUTS = set(), [], set(), [], {}  # LANES: {gpu: job names} of every lanes() call  # FAIL: "liger" (not installable) / "compile" (Inductor crashes)  # amp dtypes whose CUDA graph smoke test crashes; every command run
 
 
 def arg(cmd, flag):
@@ -117,6 +117,7 @@ def fake_run(cmd, log, gpus="0", timeout=900):
     name = os.path.basename(log)[:-4]
     lines = []
     CMDS.append((name, cmd))
+    TIMEOUTS[name] = timeout
     if any("eval_full_val.py" in c for c in cmd):  # --sources: {ckpt: {source: metrics}}, as the script writes it
         tok = arg(cmd, "--tokenizer")[0]  # rounds 24-25's other tokenizers: other rows, losses and bytes per token
         k = 1 if "-d2/" in tok else 2 if "-d3b/" in tok else 0
@@ -1031,7 +1032,7 @@ assert ctl and ctl[2] == "CHECK: this session does not reproduce the earlier run
 assert d24["data"] == {"gpu0": "v2", "gpu1": "v2-d2"} and sorted(d24["sources"]) == ["gpu0", "gpu1"], d24["data"]
 assert d24["bench"] == {} and d24["inputs"] == {}, d24
 
-print("\n================ DEV 2lane, round 26 (dense | MoE 8 experts top 2, both on kaen-data-v2-d2) ================")
+print("\n================ DEV 2lane, a 22M plan not run (dense | MoE 8 experts top 2, both on kaen-data-v2-d2) ================")
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
@@ -1040,7 +1041,7 @@ with contextlib.redirect_stdout(buf):
                 'DEV_CFG = "configs/mtp_mini_kaggle_t4x2.yaml"\nV1 = ["model.mtp_depth=0", "train.seed=1338"]\n'
                 'DEV_GPU0_ARGS = V1\nDEV_GPU1_ARGS = V1 + ["model.moe_experts=8"]\n'
                 'DEV_DATA = {"gpu0": "v2-d2", "gpu1": "v2-d2"}\nDEV_CONTROL = {"gpu0": (0.126, 0.9245)}',
-                base=False)  # round 26's Settings (after round 25)
+                base=False)  # 90ab4f6's round 26 plan; round 26 became ~150M (below)
 print(buf.getvalue())
 c, txt = dict(CMDS), buf.getvalue()
 assert LANES[-2:] == [{"0": ["gpu0", "gpu0_sources"], "1": ["gpu1", "gpu1_sources"]}, {}], LANES[-2:]
@@ -1055,13 +1056,15 @@ assert tab[1].startswith("gpu0 (v2-d2) |") and tab[2].startswith("gpu1 (v2-d2) |
 assert re.search(r"\ncontrol gpu0: val_v2 \d\.\d{4} bits/byte vs 0.9245 .+ s/step vs ~0.126 ", txt), txt
 assert d26["data"] == {"gpu0": "v2-d2", "gpu1": "v2-d2"} and d26["bench"] == {} and d26["inputs"] == {}, d26
 
-print("\n================ DEV 2lane, the Settings defaults (round 25: D2 on kaen-data-v2-d2 | D3b on -v2-d3b) ================")
+print("\n================ DEV 2lane, round 25 (D2 on kaen-data-v2-d2 | D3b on -v2-d3b) ================")
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     d25 = phase("DEV", f'DATASETS = {{"v2": "{V2}", "v2-d2": "{V2D2}", "v2-d3b": "{V2D3B}"}}\n'
-                f'TOKENIZERS = {{"v2": "{TOK_A}", "v2-d2": "{V2D2}/tokenizer.json", "v2-d3b": "{V2D3B}/tokenizer.json"}}',
-                base=None)  # the Settings as they are
+                f'TOKENIZERS = {{"v2": "{TOK_A}", "v2-d2": "{V2D2}/tokenizer.json", "v2-d3b": "{V2D3B}/tokenizer.json"}}\n'
+                'DEV_N = 7161\nDEV_CFG = "configs/mtp_mini_kaggle_t4x2.yaml"\nV1 = ["model.mtp_depth=0", "train.seed=1338"]\n'
+                'DEV_GPU0_ARGS = DEV_GPU1_ARGS = V1\nDEV_DATA = {"gpu0": "v2-d2", "gpu1": "v2-d3b"}\n'
+                'DEV_CONTROL = {"gpu0": (0.126, 0.9245)}', base=False)  # round 25's Settings
 print(buf.getvalue())
 c, txt = dict(CMDS), buf.getvalue()
 assert LANES[-2:] == [{"0": ["gpu0", "gpu0_sources"], "1": ["gpu1", "gpu1_sources"]}, {}], LANES[-2:]
@@ -1084,4 +1087,27 @@ ctl = re.search(r"\ncontrol gpu0: val_v2 (\d\.\d{4}) bits/byte vs 0.9245 \(.+\) 
 assert ctl and ctl[2] == "CHECK: this session does not reproduce the earlier runs" and float(ctl[1]) == cols[0][4], txt
 assert d25["data"] == {"gpu0": "v2-d2", "gpu1": "v2-d3b"} and sorted(d25["sources"]) == ["gpu0", "gpu1"], d25["data"]
 assert d25["bench"] == {} and d25["inputs"] == {}, d25
+
+print("\n================ DEV 2lane, the Settings defaults (round 26: dense ~150M | MoE ~150M, its recipe, on kaen-data-v2) ================")
+CMDS.clear()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    d26 = phase("DEV", f'DATASETS = {{"v2": "{V2}"}}\nTOKENIZERS = {{"v2": "{TOK_A}"}}', base=None)  # the Settings as they are
+print(buf.getvalue())
+c, txt = dict(CMDS), buf.getvalue()
+assert LANES[-2:] == [{"0": ["gpu0", "gpu0_sources"], "1": ["gpu1", "gpu1_sources"]}, {}], LANES[-2:]
+assert all(d26["status"].values()) and len(c) == 4, (sorted(c), d26["status"])
+V1 = ["model.mtp_depth=0", "train.seed=1338"]
+dense = ["model.d_model=1024", "model.n_layers=10", "model.n_heads=16", "model.n_kv_heads=4"]
+moe = ["model.d_model=512", "model.n_layers=8", "model.n_heads=8", "model.n_kv_heads=2", "model.qk_norm=true",
+       "model.moe_experts=8", "train.lr=4e-3", "train.min_lr=4e-4", "train.decay_frac=0.4", "train.batch_size=64",
+       "train.max_steps=2250", "train.warmup_steps=50", "train.eval_every=750", "train.muon_expert_ns_steps=3"]
+for n, a, steps in (("gpu0", dense, 4500), ("gpu1", moe, 2250)):  # one dataset (DATA's), the lane's items last: they win
+    assert last(c[n], "data.train_bin") == "data.train_bin=/x/train.bin" and c[n][-len(a) - 2:] == V1 + a, c[n]
+    assert last(c[n], "train.max_steps") == f"train.max_steps={steps}" and TIMEOUTS[n] == 3 * 4500, (c[n], TIMEOUTS[n])
+    assert c[f"{n}_sources"][3:7] == ["--sources", V2, "--tokenizer", TOK_A], c[f"{n}_sources"]
+assert last(c["gpu0"], "train.decay_frac") == "train.decay_frac=0.2" and not any("batch_size" in x for x in c["gpu0"]), c["gpu0"]
+assert re.search(r"\ngpu1  \|   \d\.\d{4} \| [+-]\d\.\d{4} \| +2250 \|", txt), txt  # "- AR": the final evals, equal tokens
+assert "DEV 2lane gpu1: v1 2250 steps | --set " in txt and "\ncontrol " not in txt, txt
+assert d26["bench"] == {} and d26["inputs"] == {}, d26
 print("\nDRY RUN OK")
