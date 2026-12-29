@@ -8,7 +8,9 @@
 #   this MoE, v1 recipe                      600 steps 4.8485 in 223 s
 #   this MoE, this recipe                    400 steps 4.7937 in 155 s; 600 steps 4.5259 in 241 s, peak 4.12 GB
 #   this MoE, this recipe, fp16 (T4's dtype) 600 steps 4.5258, no step skipped (not yet run on a T4)
-# Unchecked at 4,500 steps: run it as a DEV lane against v1 before it replaces anything. Commands as in
+# Twice as long: dense v1 1200 steps 4.2438 in 727 s (5.78 GB); this MoE + recipe 1000 steps 4.2486 in 388 s,
+# 1050 steps 4.2235 in 392 s: 1.85x faster (2.2x at 600 steps). The lead shrinks as runs get longer, so
+# check it at 4,500 steps as a DEV lane against v1 before it replaces anything. Commands as in
 # configs/mtp_mini_kaggle_t4x2.yaml (one run per GPU, or torchrun with train.batch_size=16).
 model:
   vocab_size: 32768
