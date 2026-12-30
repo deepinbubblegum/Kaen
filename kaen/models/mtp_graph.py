@@ -79,22 +79,7 @@ class StaticDecoder:
         # RoPE runs in q / k's dtype there: the compute dtype (blocks._head_norm keeps qk_norm's output in it)
         self.cos = rope.cos.to(cd)
         self.sin = torch.cat([-rope.sin[:, :half], rope.sin[:, half:]], -1).to(cd)  # rotate_half's sign, for roll
-        H, Hkv, Dh = a0.n_heads, a0.n_kv_heads, a0.head_dim
-        heads = torch.cat([torch.arange(H).view(Hkv, self.G).t().reshape(-1), torch.arange(H, H + 2 * Hkv)]).to(dev)
-        self.qk_w, self.gate_up, self.lam1 = {}, {}, {}
-        for b in blocks:  # query heads in (g, j) order: see the module docstring
-            a, w, wo = b.attn, self.lin_w[b.attn.qkv], self.lin_w[b.attn.out]
-            if a.v_lambda is not None:  # value residual: l0 into the v rows, l1 for _block's addcmul
-                lam = a.v_lambda.detach()
-                w = torch.cat([a.qkv.weight[: (H + Hkv) * Dh], lam[0] * a.qkv.weight[(H + Hkv) * Dh :]]).detach().to(cd)
-                self.lam1[a] = lam[1].to(cd)
-            self.lin_w[a.qkv] = w.view(H + 2 * Hkv, Dh, -1)[heads].reshape(w.shape)
-            self.lin_w[a.out] = wo.view(-1, H, Dh)[:, heads[:H]].reshape(wo.shape)
-            self.gate_up[b] = torch.cat([self.lin_w.pop(b.mlp.w_gate), self.lin_w.pop(b.mlp.w_up)])
-            if a.q_norm is not None:  # v's heads: weight 1 (their norm is computed, never used)
-                assert a.q_norm.eps == a.k_norm.eps
-                self.qk_w[a] = torch.cat([a.q_norm.weight.expand(H, -1), a.k_norm.weight.expand(Hkv, -1),
-                                          torch.ones_like(a.k_norm.weight).expand(Hkv, -1)]).detach().to(cd)
+        self._prep_blocks(blocks)
         kv = lambda: (torch.zeros(1, a0.n_kv_heads, self.S, a0.head_dim, dtype=cd, device=dev),  # noqa: E731
                       torch.zeros(1, a0.n_kv_heads, self.S, a0.head_dim, dtype=cd, device=dev))
         self.kv = [kv() for _ in model.layers]
@@ -125,6 +110,28 @@ class StaticDecoder:
         self.w_head = self.lin_w[model.lm_head]
         self.graphs = None
 
+    def _prep_blocks(self, blocks: list):
+        """_block's copies of each block's weights (self.lin_w: the model's Linear weights in the compute dtype; self.G):
+        qkv / out with the query heads in (g, j) order (value_residual's l0 folded into the v rows, l1 kept in lam1),
+        SwiGLU's gate | up stacked, qk_norm's weights joined."""
+        a0 = blocks[0].attn
+        H, Hkv, Dh = a0.n_heads, a0.n_kv_heads, a0.head_dim
+        heads = torch.cat([torch.arange(H).view(Hkv, self.G).t().reshape(-1), torch.arange(H, H + 2 * Hkv)]).to(self.dev)
+        self.qk_w, self.gate_up, self.lam1 = {}, {}, {}
+        for b in blocks:  # query heads in (g, j) order: see the module docstring
+            a, w, wo = b.attn, self.lin_w[b.attn.qkv], self.lin_w[b.attn.out]
+            if a.v_lambda is not None:  # value residual: l0 into the v rows, l1 for _block's addcmul
+                lam = a.v_lambda.detach()
+                w = torch.cat([a.qkv.weight[: (H + Hkv) * Dh], lam[0] * a.qkv.weight[(H + Hkv) * Dh :]]).detach().to(self.cd)
+                self.lam1[a] = lam[1].to(self.cd)
+            self.lin_w[a.qkv] = w.view(H + 2 * Hkv, Dh, -1)[heads].reshape(w.shape)
+            self.lin_w[a.out] = wo.view(-1, H, Dh)[:, heads[:H]].reshape(wo.shape)
+            self.gate_up[b] = torch.cat([self.lin_w.pop(b.mlp.w_gate), self.lin_w.pop(b.mlp.w_up)])
+            if a.q_norm is not None:  # v's heads: weight 1 (their norm is computed, never used)
+                assert a.q_norm.eps == a.k_norm.eps
+                self.qk_w[a] = torch.cat([a.q_norm.weight.expand(H, -1), a.k_norm.weight.expand(Hkv, -1),
+                                          torch.ones_like(a.k_norm.weight).expand(Hkv, -1)]).detach().to(self.cd)
+
     # ------------------------------------------------------------------ static forward pieces
     def _lin(self, mod: nn.Linear, x: torch.Tensor) -> torch.Tensor:
         return F.linear(x.to(self.cd), self.lin_w[mod])
@@ -139,12 +146,14 @@ class StaticDecoder:
         """RoPE.rotate on [B, T, heads, Dh]: roll by Dh / 2 = rotate_half up to its sign, which sin carries."""
         return qk * cos + qk.roll(qk.shape[-1] // 2, -1) * sin
 
-    def _ctx(self, pos: torch.Tensor):
+    def _ctx(self, pos: torch.Tensor, S: int | None = None):
         """What every block of one forward at positions pos [T] shares: RoPE cos / sin [T, 1, Dh] and the attention
-        bias [T*G, S] in fp32, _attend's score dtype (rows t*G + g: the GQA fold of _block)."""
-        bias = torch.zeros(pos.shape[0], self.G, self.S, dtype=torch.float32, device=self.dev)
-        bias.masked_fill_(self.arS > pos[:, None, None], float("-inf"))
-        return self.cos.index_select(0, pos)[:, None], self.sin.index_select(0, pos)[:, None], bias.view(-1, self.S)
+        bias [T*G, S] in fp32, _attend's score dtype (rows t*G + g: the GQA fold of _block); S: the cache's slots,
+        default self.S."""
+        S = S or self.S
+        bias = torch.zeros(pos.shape[0], self.G, S, dtype=torch.float32, device=self.dev)
+        bias.masked_fill_(self.arS[:S] > pos[:, None, None], float("-inf"))
+        return self.cos.index_select(0, pos)[:, None], self.sin.index_select(0, pos)[:, None], bias.view(-1, S)
 
     def _fold_q(self, q: torch.Tensor) -> torch.Tensor:
         """q [B, T, H, Dh] (heads in (g, j) order) -> [B, H_kv, T*G, Dh], rows t*G + g of KV head j. q is in the

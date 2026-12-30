@@ -11,6 +11,7 @@ sys.path[:0] = [os.path.join(os.path.dirname(__file__), ".."), os.path.join(os.p
                 os.path.dirname(__file__)]
 import eval_full_val  # noqa: E402
 from kaen.models.ncm import HierarchicalNCM, ncm_greedy, ratio_loss  # noqa: E402
+from kaen.models.ncm_graph import NCMStaticDecoder  # noqa: E402
 from test_mtp import _train  # noqa: E402
 
 V, T = 64, 16
@@ -97,6 +98,32 @@ def test_greedy_matches_forward(enc_identity, cap):
     seq = torch.cat([prompt, out[:, :-1]], 1)
     assert torch.equal(model.lm_head(model.hidden(seq)).argmax(-1)[:, 29:], out)
     assert st["chunks"] == int(model._trunk(seq)[2].sum()) > (st["K"] == 8) * 7, st
+
+
+@pytest.mark.parametrize("graph", [False, pytest.param(True, marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA graphs need CUDA"))])
+@pytest.mark.parametrize("enc_identity, cap, vr", [(False, 1.25, True), (True, 0.5, True), (True, 4.0, False)])
+def test_static_decoder_equals_ncm_greedy(graph, enc_identity, cap, vr):
+    """NCMStaticDecoder (fp32; on CUDA as captured graphs, the chunk flag read back per token) gives ncm_greedy's
+    tokens and chunk count, at the chunkings of test_greedy_matches_forward (the cap too); one decoder, two prompts
+    (the second reuses the graphs)."""
+    torch.manual_seed(0)
+    dev = "cuda" if graph else "cpu"
+    model = HierarchicalNCM(V, 32, 4, 2, enc_layers=1, main_layers=1, dec_layers=2, max_seq_len=64,
+                            value_residual=vr).eval()
+    model.cap = cap
+    if enc_identity:
+        with torch.no_grad():
+            for n, w in model.layers["enc"].named_parameters():
+                if "norm" not in n and "lambda" not in n:
+                    w.zero_()
+    model = model.to(dev)
+    dec = NCMStaticDecoder(model, 20, cuda_graph=graph)
+    for seed in (4, 5):
+        prompt = torch.randint(0, V, (1, 30), generator=torch.Generator().manual_seed(seed)).to(dev)
+        ref, st_ref = ncm_greedy(model, prompt, 20)
+        out, st = dec(prompt)
+        assert torch.equal(out, ref) and st == {"chunks": st_ref["chunks"], "K": st_ref["K"]}, (out, ref, st, st_ref)
 
 
 @pytest.mark.slow  # trains in a subprocess (~20 s): pytest -m slow, or the Kaggle CPU notebook
