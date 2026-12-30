@@ -26,8 +26,7 @@ from tokenizers import Tokenizer
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kaen.models.blocks import MoE  # noqa: E402
-from kaen.models.mtp import MTPLM  # noqa: E402
-from train_ar_baseline import source_rows, strip_prefix  # noqa: E402
+from train_ar_baseline import build_model, source_rows, strip_prefix  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOK_A = os.path.join(ROOT, "tokenizer", "tokenizer.json")
@@ -96,10 +95,10 @@ def compute_params(model: torch.nn.Module, out_weight: torch.Tensor, skip: str =
 
 def kaen_model(ckpt: str, tok_path: str, device):
     """(nll, encode, separator, parameters, compute parameters, training tokens) of a Kaen checkpoint: the main head
-    of MTPLM's own eval forward."""
+    of its own eval forward (MTPLM, or HierarchicalNCM with model.ncm_chunk > 0: an exact next-token CE too)."""
     ck = torch.load(ckpt, map_location="cpu", weights_only=False)
     cfg, tc = ck["config"], ck["config"]["train"]
-    model = MTPLM(**cfg["model"])
+    model = build_model(cfg["model"])
     model.load_state_dict(strip_prefix(ck["model"]))
     model.to(device).eval()
     tok = Tokenizer.from_file(tok_path)
@@ -112,11 +111,14 @@ def kaen_model(ckpt: str, tok_path: str, device):
         return model.last["main"][0].item() * rows[:, 1:].numel()  # the mean over the rows' targets
 
     encode = lambda docs: [e.ids for e in tok.encode_batch_fast(docs, add_special_tokens=False)]  # noqa: E731
-    total, used = compute_params(model, model.lm_head.weight if model.vocab is None else None, skip="mtp.")
-    if model.vocab is not None:  # AdaptiveVocab: its tables are the tied output head, put back what was taken off
+    vocab = getattr(model, "vocab", None)
+    # shortcut: NCM's main blocks run once per chunk (~1/4 of the tokens) but count here as per token (overstates
+    # compute, never flatters Kaen); scale them by tokens per chunk if NCM's MFLOP/B ever decides anything
+    total, used = compute_params(model, model.lm_head.weight if vocab is None else None, skip="mtp.")
+    if vocab is not None:  # AdaptiveVocab: its tables are the tied output head, put back what was taken off
         # shortcut: counts every cluster's table though a token multiplies by the head's and at most one tail's
         # (overstates compute, never flatters Kaen); weight each tail by its token share if it ever matters
-        used += sum(t.weight.numel() for t in model.vocab.tables)
+        used += sum(t.weight.numel() for t in vocab.tables)
     # shortcut: training tokens = steps x batch_size x grad_accum x seq_len, a single-process run (DEV 2lane); a ddp
     # run's batch_size is per rank: x world, which the checkpoint does not record
     return (nll, encode, tok.token_to_id("<|eos|>"), total, used,

@@ -97,6 +97,23 @@ def test_kaen_adaptive_vocab_nats_and_compute_count_every_table(tmp_path):
     assert used == total == sum(p.numel() for p in model.parameters())  # tied tables: all counted as compute
 
 
+def test_kaen_ncm_nats_are_its_eval_ce(tmp_path):
+    """A HierarchicalNCM checkpoint (model.ncm_chunk > 0, rounds 27-29's NCM lanes) scores as the trainer built it."""
+    mc = {"vocab_size": V, "d_model": 32, "n_layers": 1, "n_heads": 4, "n_kv_heads": 2, "max_seq_len": 256,
+          "ncm_chunk": 4, "ncm_enc": 1, "ncm_dec": 2, "qk_norm": True, "value_residual": True}
+    torch.manual_seed(0)
+    model = sb.build_model(mc).eval()
+    torch.save({"model": model.state_dict(), "step": 10, "config": {"model": mc, "train": {"seq_len": 256,
+                                                                                           "batch_size": 32}}},
+               tmp_path / "ckpt.pt")
+    nll, _, _, total, used, train = sb.kaen_model(str(tmp_path / "ckpt.pt"), TOKJSON, torch.device("cpu"))
+    for rows in (torch.randint(0, V, (3, 257)), torch.randint(0, V, (1, 2))):  # full rows, a stream's last 1 target
+        with torch.no_grad():
+            ref = model(rows)[0].item() * rows[:, 1:].numel()
+        assert nll(rows) == pytest.approx(ref, rel=1e-4) and math.isfinite(ref)
+    assert total == sum(p.numel() for p in model.parameters()) and 0 < used <= total and train == 10 * 32 * 256
+
+
 def test_hf_nats_and_compute_params(tmp_path):
     model = hf_dir(tmp_path / "tied").eval()
     nll, enc, sep, total, used, _, tok = sb.hf_model(str(tmp_path / "tied"), torch.device("cpu"))
