@@ -3,7 +3,7 @@ the trainer's and the bench's formats (tests/test_notebook.py checks the parser 
 
     python tests/nb_dryrun.py notebooks/kaen_mtp_kaggle.ipynb   # prints DRY RUN OK; tests/test_notebook.py runs it
 """
-import contextlib, glob, io, json, math, os, re, sys, tempfile, time
+import contextlib, glob, io, json, math, os, re, shutil, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
@@ -136,6 +136,7 @@ def fake_run(cmd, log, gpus="0", timeout=900):
         load_config(os.path.join(ROOT, arg(cmd, "--config")[0]), arg(cmd, "--set"))  # KeyError: a key the config lacks
         kv = dict(c.split("=", 1) for c in cmd if "=" in c and not c.startswith("--"))
         steps, seed, out = int(kv["train.max_steps"]), int(kv["train.seed"]), kv["train.out_dir"]
+        end = steps // 40 * 10 if "--stop-at" in cmd else steps  # --stop-at: the session ends at a quarter of the run
         depth = int(kv.get("model.mtp_depth", 2))  # the pinned P0-P2 configs' default (v1 at HEAD: 0 since 2026-12-27)
         ar = depth == 0
         ddp = "torch.distributed.run" in cmd
@@ -156,10 +157,10 @@ def fake_run(cmd, log, gpus="0", timeout=900):
         base = (4.70 if ar else 4.66) + (seed - 1337) * 0.004 - 0.05 * (steps > 4500) - 0.03 * muon - 0.01 * vres
         os.makedirs(out, exist_ok=True)
         every = int(kv.get("train.eval_every", 1500))
-        ev_steps = sorted({x for x in range(every, steps + 1, every)} | {steps} |
-                          {int(x) for x in re.findall(r"\d+", kv.get("train.eval_steps", "[3600]")) if int(x) <= steps})
+        ev_steps = sorted({x for x in range(every, end + 1, every)} | {end} |
+                          {int(x) for x in re.findall(r"\d+", kv.get("train.eval_steps", "[3600]")) if int(x) <= end})
         with open(f"{out}/metrics.jsonl", "w") as m:
-            for st in range(10, steps + 1, 10):
+            for st in range(10, end + 1, 10):
                 lines.append(f"step {st:6d} | loss {9 - st / steps:.4f} | acc 0.100 | gnorm "
                              f"{'inf' if st == 10 else '1.20'} | lr 1.50e-03 | scale 65536 | 1.0s | peak 1.0/1.3G\n")
             for st in ev_steps:
@@ -169,6 +170,7 @@ def fake_run(cmd, log, gpus="0", timeout=900):
                 rec.update(fake_heads(loss, depth, sl))
                 m.write(json.dumps(rec) + "\n")
                 lines.append(f"  eval | loss {loss:.4f} | acc 0.290 | train time {st * s:.1f}s | eval 9.5s\n")
+        lines += [f"[stop] --stop-at reached at step {end} of {steps}: --resume continues\n"] * (end < steps)
         lines += [f"[time] step 1 (compile + warmup) {60.0 if comp else 3.0}s | steady {s:.3f} s/step over steps 11..{steps} | "
                   f"{8192 / s:,.0f} tok/s\n",
                   f"[time] training wall-clock (eval excluded) {steps * s:.1f}s for steps 1..{steps}\n",
@@ -178,7 +180,7 @@ def fake_run(cmd, log, gpus="0", timeout=900):
                       f"{l} {0.5 + l / 100:.3f}/{0.5 - l / 100:.3f}" for l in range(1, 16)) + "\n"] if vres else []),
                   f"[amp] fp16 GradScaler: 1 of {steps} steps skipped (inf/NaN gradients), final scale 32768\n",
                   "[mem] peak per GPU (allocated/reserved): " + ("1.6/2.0G, 1.6/2.0G" if ddp else "2.10/2.75G") + "\n"]
-        json.dump({"model": 1, "optimizer": 2, "scheduler": 3, "scaler": 4, **({"muon": 5} if muon else {}), "step": steps,
+        json.dump({"model": 1, "optimizer": 2, "scheduler": 3, "scaler": 4, **({"muon": 5} if muon else {}), "step": end,
                    "config": {"model": {"mtp_depth": depth}}}, open(f"{out}/ckpt.pt", "w"))
     elif "pytest" in cmd:
         lines = ["....\n", "3 skipped in 1.0s\n" if "liger" in FAIL and any("compiled_training_step" in c for c in cmd)
@@ -222,7 +224,8 @@ class FakeSubprocess:  # pip / version probe of P2s: never touch this machine's 
 DEV_OFF = ('DEV_FP32 = DEV_PROFILE = []\nDEV_XBENCH = {}\nDEV_EQTIME = {}\n'  # round 19-21's lane extras, v1 and round
            'DEV_CFG = "configs/mtp_v2b_kaggle_t4x2.yaml"\nDEV_FROM_STEP = 4500\n'  # 20's 7161-step input: off before them
            'DEV_DATA = {}\nDEV_CONTROL = {}\nDEV_NCM_DECODE = ()\n'  # round 24's: one dataset, no control lane; round 29's decode bench
-           'DEV_SEC_PER_STEP = 3\n')  # the lane timeout per step before round 30's 497M
+           'DEV_SEC_PER_STEP = 3\n'  # the lane timeout per step before round 30's 497M
+           'DEV_MODE = "2lane"\nDEV_STOP_H = 0\nRESUME_FROM = ""\n')  # round 31's: ddp, a session's end, resumed runs
 DEV_BASE = DEV_OFF + ('DEV_N = DEV_FROM_STEP = 4500\nAR_ARGS = ["model.mtp_depth=0", "train.eval_every=500", "train.seed=1338"]\n'
             'DEV_GPU0_ARGS = AR_ARGS + ["train.max_steps=5000"]\n'
             'DEV_GPU1_ARGS = AR_ARGS + ["train.optimizer=muon", "train.muon_ns_dtype=fp16"]\nDEV_PROFILE = DEV_PROFILE_FP32 = []\n')
@@ -1182,11 +1185,14 @@ assert re.search(r"\ngpu1  \|   \d\.\d{4} \| [+-]\d\.\d{4} \| +7161 \|", txt), t
 assert "DEV 2lane gpu0: v1 7161 steps | --set " in txt and "\ncontrol " not in txt, txt
 assert d29["bench"] == {} and d29["inputs"] == {}, d29
 
-print("\n================ DEV 2lane, the Settings defaults (round 30: MoE 500M, lr 4e-3 | 2e-3) ================")
+print("\n================ DEV 2lane, round 30 (MoE 500M, lr 4e-3 | 2e-3) ================")
 CMDS.clear()
 buf = io.StringIO()
+MOE500 = ["model.mtp_depth=0", "train.seed=1338", "train.warmup_steps=40", "train.decay_frac=0.4", "train.eval_every=188"]
 with contextlib.redirect_stdout(buf):
-    d30 = phase("DEV", f'DATASETS = {{"v2": "{V2}"}}\nTOKENIZERS = {{"v2": "{TOK_A}"}}', base=None)  # the Settings as they are
+    d30 = phase("DEV", f'DATASETS = {{"v2": "{V2}"}}\nTOKENIZERS = {{"v2": "{TOK_A}"}}\nDEV_N = 563\nDEV_SEC_PER_STEP = 12\n'
+                f'DEV_CFG = "configs/kaen_moe500m_t4x2.yaml"\nDEV_GPU0_ARGS = {MOE500!r}\n'
+                f'DEV_GPU1_ARGS = {MOE500 + ["train.lr=2e-3", "train.min_lr=2e-4"]!r}', base=False)  # round 30's Settings
 print(buf.getvalue())
 c, txt = dict(CMDS), buf.getvalue()
 assert LANES[-2:] == [{"0": ["gpu0", "gpu0_sources"], "1": ["gpu1", "gpu1_sources"]}, {}], LANES[-2:]  # no decode bench
@@ -1201,5 +1207,43 @@ assert not any(x.startswith("train.lr=") for x in c["gpu0"]), c["gpu0"]  # gpu0:
 assert last(c["gpu1"], "train.lr") == "train.lr=2e-3" and last(c["gpu1"], "train.min_lr") == "train.min_lr=2e-4", c["gpu1"]
 assert re.search(r"\ngpu1  \|   \d\.\d{4} \| [+-]\d\.\d{4} \| +563 \|", txt), txt  # gpu1 - gpu0, equal tokens
 assert d30["bench"] == {} and d30["inputs"] == {}, d30
+
+print("\n================ DEV ddp, the Settings defaults (round 31: MoE 500M main run, session 1) ================")
+CMDS.clear()
+buf = io.StringIO()
+r31 = f'DATASETS = {{"v2": "{V2}"}}\nTOKENIZERS = {{"v2": "{TOK_A}"}}\nRESUME_FROM = "{OUT}/input31"\n'
+t0 = time.time()
+with contextlib.redirect_stdout(buf):
+    d31 = phase("DEV", r31, base=None)  # the Settings as they are; no input to resume yet
+print(buf.getvalue())
+c, txt, ck31 = dict(CMDS), buf.getvalue(), f"{OUT}/checkpoints/DEV/ddp/ckpt.pt"
+assert list(c) == ["ddp"] and LANES[-1] == {"0,1": ["ddp"]} and all(d31["status"].values()), (sorted(c), LANES[-1:])
+cmd = c["ddp"]
+assert "torch.distributed.run" in cmd and cmd[cmd.index("--config") + 1] == "configs/kaen_moe500m_t4x2.yaml", cmd
+for item in ("train.max_steps=37300", "train.batch_size=16", "train.save_every=500", "train.eval_every=2500",
+             "train.warmup_steps=500", "train.decay_frac=0.4", "train.seed=1338", "model.mtp_depth=0"):
+    assert last(cmd, item.split("=")[0]) == item, (item, cmd)  # MAIN's items win over DEVSET's
+assert not any(x.startswith(("train.lr=", "train.grad_accum=")) for x in cmd), cmd  # the config's lr 4e-3, accum 8
+stop = float(cmd[cmd.index("--stop-at") + 1])
+assert abs(stop - (t0 + 10 * 3600)) < 60 and abs(TIMEOUTS["ddp"] - (10 * 3600 + 1800)) < 60, (stop, TIMEOUTS["ddp"])
+assert "ddp stopped at step 9320 of 37300 (--stop-at)" in txt and re.search(r"\nddp   \|   \d\.\d{4} \| -       \|  9320 \|", txt), txt
+assert isinstance(json.load(open(ck31)), dict) and json.load(open(ck31))["step"] == 9320  # full state kept for --resume
+
+print("\n================ DEV ddp, round 31 session 2: RESUME_FROM finds session 1's output ================")
+IN31 = f"{OUT}/input31/kaen-r31-s1/checkpoints/DEV/ddp"
+shutil.copytree(os.path.dirname(ck31), IN31)  # session 1's output, saved as a dataset and added as an input
+shutil.rmtree(f"{OUT}/checkpoints/DEV/ddp")  # a new session starts with an empty /kaggle/working
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    phase("DEV", r31, base=None)
+print(buf.getvalue())
+assert f"resume: {IN31} -> {OUT}/checkpoints/DEV/ddp" in buf.getvalue().replace("\\", "/"), buf.getvalue()
+os.makedirs(f"{OUT}/input31/kaen-r31-s2/checkpoints/DEV/ddp")  # two sessions' outputs added: which one is unclear
+open(f"{OUT}/input31/kaen-r31-s2/checkpoints/DEV/ddp/ckpt.pt", "w").write("{}")
+try:
+    phase("DEV", r31, base=None)
+    raise SystemExit("expected an AssertionError")
+except AssertionError as e:
+    assert "more than one input holds the same run" in str(e), e
 
 print("\nDRY RUN OK")
