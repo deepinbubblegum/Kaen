@@ -1011,6 +1011,18 @@ def test_resume_continues_from_the_rolling_checkpoint(tmp_path):
 
 
 @pytest.mark.slow  # trains in subprocesses (~30 s): pytest -m slow, or the Kaggle CPU notebook
+def test_stop_at_ends_every_rank_at_one_step_and_resume_finishes(tmp_path):
+    """--stop-at UNIX_TIME (a Kaggle session's end): at the first log step past it every rank stops, rank 0 saves a
+    resumable ckpt.pt there after a val eval, and the next session's --resume runs on to max_steps."""
+    ck, rec, log = _train(tmp_path, "run", 2, 2, "--resume", "--set", "train.max_steps=6", "--stop-at", "1")
+    assert "[stop]" in log and ck["step"] == 1 and "optimizer" in ck and "scaler" in ck, log
+    assert [r["step"] for r in rec if "val/loss" in r] == [1]
+    ck2, rec2, log2 = _train(tmp_path, "run", 2, 2, "--resume", "--set", "train.max_steps=6")
+    assert "at step 1" in log2 and "[stop]" not in log2 and ck2["step"] == 6
+    assert [r["step"] for r in rec2 if "val/loss" in r] == [1, 2, 4, 6]  # appended to the same metrics file
+
+
+@pytest.mark.slow  # trains in subprocesses (~30 s): pytest -m slow, or the Kaggle CPU notebook
 def test_trainer_trains_mtp_heads_on_a_frozen_ar_checkpoint(tmp_path):
     """train.init_from (an AR checkpoint) + train.freeze_trunk: the run's checkpoint keeps every AR weight bit for
     bit, adds MTP modules, its optimizer holds only them, and every eval reports the AR model's own val loss."""

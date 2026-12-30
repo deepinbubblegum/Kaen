@@ -298,6 +298,8 @@ def main():
     ap.add_argument("--config", default="configs/ar_baseline_mini.yaml")
     ap.add_argument("--set", nargs="*", action="extend", default=[], metavar="KEY=VALUE")
     ap.add_argument("--resume", action="store_true", help="continue from <out_dir>/ckpt.pt if it exists")
+    ap.add_argument("--stop-at", type=float, default=0, metavar="UNIX_TIME",
+                    help="stop at the first log step past this time, with an eval and a resumable ckpt.pt (a session's end)")
     args = ap.parse_args()
 
     rank, world, _ = ddp_setup()
@@ -446,6 +448,13 @@ def main():
         for m in moes:  # rank 0's bias reaches every rank: DDP broadcasts buffers at each forward
             m.update_bias()
         skipped += skip
+        if args.stop_at and step < N and step % tc["log_every"] == 0:  # the log line syncs here anyway
+            late = torch.tensor([float(time.time() >= args.stop_at)], device=device)
+            if world > 1:  # every rank stops at the same step: a rank left alone would hang in its next all-reduce
+                dist.all_reduce(late, op=dist.ReduceOp.MAX)
+            if late.item():
+                N = step  # this step is the run's last: eval, final ckpt.pt and summaries as at max_steps
+                print(f"[stop] --stop-at reached at step {step} of {tc['max_steps']}: --resume continues")
         if step in (first, W, N):
             sync()
             marks[step] = time.time()
@@ -493,7 +502,9 @@ def main():
             t_train = time.time()
             if W <= step < N:  # marks[W] is taken before step W's eval, marks[N] before step N's
                 paused += t_train - t_pause
-    if W > step0:
+        if step == N:  # --stop-at moved N below max_steps
+            break
+    if step0 < W < N:  # --stop-at may stop before step W
         steady = marks[N] - marks[W] - paused  # eval / save time excluded, as from train_time
         print(f"[time] step {first} (compile + warmup) {marks[first] - t_start:.1f}s | steady {steady / (N - W):.3f} "
               f"s/step over steps {W + 1}..{N} | {tok_step * (N - W) / steady:,.0f} tok/s")
