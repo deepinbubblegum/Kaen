@@ -2,24 +2,39 @@
 
 One model, one stage, the plain next-token loss (docs/superpowers/specs/2026-12-30-hierarchical-ncm-design.md):
   encoder blocks over tokens -> x^ [B, T, d]
-  router: p_t = (1 - cos(q_t, k_{t-1})) / 2 (p_0 = 1); a chunk (concept) starts where p_t >= 1/2
-  main blocks over the chunks' first vectors only (chunk sequence, RoPE position = chunk index)
-  smoothing: z_j <- P_j z_j + (1 - P_j) z_{j-1} (P_j = p at chunk j's start), one [n, n] matrix per row
+  router, no weights of its own: p_t = (1 - cos(x^_t, x^_{t-1})) / 2 (p_0 = 1); a chunk (concept) starts where
+  p_t >= 1/2, at most K chunks a row (K = cap * T / chunk rounded up to 8: later boundaries are dropped, which is
+  causal; fixed shapes, no host sync)
+  main blocks over the chunks' first vectors only ([B, K], causal, RoPE position = chunk index)
+  smoothing: z_j <- P_j z_j + (1 - P_j) z_{j-1} (P_j = p at chunk j's start) of RMSNorm(z), one [K, K] matrix per
+  row, times z_scale (per channel, from 0.1: main's output enters the decoder small)
   each token takes its chunk's z (which has seen tokens up to the chunk's first one), times a straight-through
   confidence (forward 1, gradient into the router), plus x^ -> decoder blocks -> norm -> tied head.
 Training adds the ratio loss that pulls the boundary rate to 1 / chunk. Every output at position t depends on
 tokens <= t only, so its CE is an exact NLL, comparable with an AR model's.
 
 DEV round 27 (T4 x2 fp16, kaen-data-v2, 7161 steps of 32 x 256, seed 1338, qk_norm / lr 4e-3 / decay 0.4): AR
-d384 x 6 (22.0M) 3.8170 in 951 s (0.133 s/step, 1.61 GB) vs this, enc 2 + main 8 + dec 2, chunk 4 (31.8M) 3.9208 in
-1,174 s (0.164 s/step, 2.67 GB): +0.104, val_v2 +0.025 bits per byte (thai +0.017, python +0.051). The gap by step:
-1500 +0.228, 3000 +0.151, 4500 +0.129, 6000 +0.112, 7161 +0.104, so it closes slowly. Tokens per chunk held 3.2-5.9
-in training. A token inside a chunk sees the main blocks' context only up to its chunk's first token.
+d384 x 6 (22.0M) 3.8170 in 951 s (0.133 s/step, 1.61 GB) vs enc 2 + main 8 + dec 2, chunk 4, no value residual, a
+router Linear, main's output added as it came (31.8M) 3.9208 in 1,174 s (0.164 s/step, 2.67 GB): +0.104 (+0.228 at
+step 1500).
+Local RTX 3060 probes (kaen-data-v1, 1500 steps of 32 x 256, the same recipe, fp16; val at 1500; AR 6 blocks 4.1586,
+AR 5 blocks 4.1853; noise about +-0.005): that NCM 4.3643; + value residual 4.2532; enc 1 + dec 3 4.2241; + RMSNorm
+and a 0.1 scale on main's output 4.1954; main 8 -> 2 4.1993, -> 1 4.2123 (main's worth saturates at 1-2 blocks);
+enc 1 + main 1 + dec 4 4.1704-4.1744; the router without weights 4.1689 (22.03M, as AR 6); main 0 4.1836 (main's
+one block is worth ~0.015, about 0.6 of a token block, at 0.4 of its time). Within noise: chunk 2 / 3 or ~20 tokens
+per chunk (ratio weight 0.01), lr 6e-3, z_scale from 0.3, main's output into every decoder block, main mixing in the
+encoder's values, RoPE at main = token positions, + the previous chunk's mean at main's input. Worse: encoder 0
+(4.1969). 3000 steps: AR 3.9405, this 3.9582 (+0.018), main 4 3.9568. Wall time per step of 32 x 256 (3060, fp16,
+Muon): AR 99.7 ms, 1.61 GB; this 97.3 ms, 1.58 GB.
+K depends on T: train and evaluate at the same T (a prefix of a row can cap differently from the row).
 """
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from .blocks import RMSNorm, TransformerBlock
 from .mtp import _part_loss
@@ -34,56 +49,64 @@ def ratio_loss(f: torch.Tensor, g: torch.Tensor, n: float) -> torch.Tensor:
 class HierarchicalNCM(nn.Module):
     def __init__(self, vocab_size: int, d_model: int, n_heads: int, n_kv_heads: int, enc_layers: int,
                  main_layers: int, dec_layers: int, chunk: float = 4.0, ratio_weight: float = 0.03,
-                 max_seq_len: int = 1024, qk_norm: bool = True, ce_chunk: int = 2048):
+                 max_seq_len: int = 1024, qk_norm: bool = True, ce_chunk: int = 2048, value_residual: bool = False,
+                 cap: float = 1.25):
         super().__init__()
-        blocks = lambda n: nn.ModuleList(TransformerBlock(d_model, n_heads, 0.0, max_seq_len, n_kv_heads, qk_norm)  # noqa: E731
-                                         for _ in range(n))
+        # value_residual (as MTPLM's): the encoder's blocks 1.. and every decoder block mix in encoder block 0's
+        # values of the same tokens; main blocks 1.. mix in main block 0's values of the same chunks
+        blocks = lambda n, first: nn.ModuleList(TransformerBlock(  # noqa: E731
+            d_model, n_heads, 0.0, max_seq_len, n_kv_heads, qk_norm, value_residual and (l > 0 or not first))
+            for l in range(n))
         self.tok_emb = nn.Embedding(vocab_size, d_model)
         # under "layers.": make_optimizer puts their matrices on Muon, as MTPLM's blocks
-        self.layers = nn.ModuleDict({"enc": blocks(enc_layers), "main": blocks(main_layers), "dec": blocks(dec_layers),
-                                     "router": nn.Linear(d_model, 2 * d_model, bias=False)})  # [q | k]
+        self.layers = nn.ModuleDict({"enc": blocks(enc_layers, True), "main": blocks(main_layers, True),
+                                     "dec": blocks(dec_layers, enc_layers == 0)})
         self.norm = RMSNorm(d_model)
+        self.z_scale = nn.Parameter(torch.full((d_model,), 0.1))
         self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
         for m in self.modules():
             if isinstance(m, (nn.Linear, nn.Embedding)):
                 nn.init.normal_(m.weight, std=0.02)
         self.lm_head.weight = self.tok_emb.weight
-        with torch.no_grad():  # q = k = x^ at init (H-Net): p_t starts from how much x^ changes between neighbours
-            self.layers["router"].weight.copy_(torch.eye(d_model).repeat(2, 1))
-        self.chunk, self.ratio_weight, self.ce_chunk, self.last, self.stats = chunk, ratio_weight, ce_chunk, {}, {}
+        self.chunk, self.cap, self.ratio_weight, self.ce_chunk = chunk, cap, ratio_weight, ce_chunk
+        self.last, self.stats = {}, {}
+
+    @staticmethod
+    def _run(blocks, h: torch.Tensor, v1: torch.Tensor | None = None, **kw):
+        """blocks over h -> (h, v1): v1 = the first block's values unless given (value_residual)."""
+        for blk in blocks:
+            h, kv = blk(h, return_kv=True, **kw, **({"v1": v1} if blk.attn.v_lambda is not None else {}))
+            v1 = kv[1] if v1 is None else v1
+        return h, v1
 
     def _trunk(self, x: torch.Tensor, boundary: torch.Tensor | None = None):
-        """x [B, T] -> (normed decoder output [B, T, d], p [B, T] fp32, boundaries [B, T] bool). boundary: forced
-        chunk starts (tests); position 0 always starts one."""
+        """x [B, T] -> (normed decoder output [B, T, d], p [B, T] fp32, boundaries [B, T] bool, after the cap).
+        boundary: forced chunk starts (tests); position 0 always starts one."""
         B, T = x.shape
         pos = torch.arange(T, device=x.device)
-        h = self.tok_emb(x)
-        for blk in self.layers["enc"]:
-            h = blk(h, is_causal=True, position_ids=pos)
-        xh, d = h, h.shape[-1]
-        qk = nn.functional.normalize(self.layers["router"](xh).float().unflatten(-1, (2, d)), dim=-1)
-        cos = (qk[:, 1:, 0] * qk[:, :-1, 1]).sum(-1)
+        xh, v1 = self._run(self.layers["enc"], self.tok_emb(x), is_causal=True, position_ids=pos)
+        d = xh.shape[-1]
+        xn = F.rms_norm(xh, (d,), eps=1e-6)  # unit RMS, in xh's dtype
+        cos = (xn[:, 1:] * xn[:, :-1]).sum(-1, dtype=torch.float32) / d
         p = torch.cat([cos.new_ones(B, 1), ((1 - cos) / 2).clamp(0, 1)], 1)
         b = (p >= 0.5) if boundary is None else boundary.clone()
         b[:, 0] = True
-        cid = b.long().cumsum(1) - 1  # each position's chunk
-        rows, cols = b.nonzero(as_tuple=True)  # chunk starts, row-major: in chunk order within a row
-        n = int(cid[:, -1].max()) + 1  # the one host sync (with nonzero's)
-        z = xh.new_zeros(B, n, d).index_put((rows, cid[rows, cols]), xh[rows, cols])
-        P = p.new_ones(B, n).index_put((rows, cid[rows, cols]), p[rows, cols])  # padding chunks: P = 1, after all real ones
-        cpos = torch.arange(n, device=x.device)
-        for blk in self.layers["main"]:
-            z = blk(z, is_causal=True, position_ids=cpos)  # causal: padding at the end never reaches a real chunk
+        K = min(T, math.ceil(T * self.cap / self.chunk / 8) * 8)
+        cid = b.long().cumsum(1) - 1
+        b, cid = b & (cid < K), cid.clamp_max(K - 1)  # each position's chunk; boundaries past the K-th dropped
+        put = torch.where(b, cid + torch.arange(B, device=x.device)[:, None] * K, B * K).flatten()  # B * K: a spare
+        z = xh.new_zeros(B * K + 1, d).index_copy(0, put, xh.flatten(0, 1))[:-1].view(B, K, d)
+        z = self._run(self.layers["main"], z, is_causal=True, position_ids=torch.arange(K, device=x.device))[0]
+        P = p.new_ones(B * K + 1).index_copy(0, put, p.flatten())[:-1].view(B, K)  # empty chunks: P = 1, after all
         # smoothing as A @ z, A[j, i] = P_i prod_{k = i+1..j} (1 - P_k) for i <= j: cumsums of logs, in fp32
         S = torch.log((1 - P).clamp_min(1e-6)).cumsum(1)
-        tri = torch.ones(n, n, dtype=torch.bool, device=x.device).tril()
+        tri = torch.ones(K, K, dtype=torch.bool, device=x.device).tril()
         A = P[:, None, :] * torch.exp((S[:, :, None] - S[:, None, :]).masked_fill(~tri, float("-inf")))
-        z = torch.bmm(A, z.float()).to(z.dtype)
+        z = (torch.bmm(A, F.rms_norm(z.float(), (d,), eps=1e-6)) * self.z_scale).to(xh.dtype)
         up = z.gather(1, cid[..., None].expand(-1, -1, d))
         c = torch.where(b, p, 1 - p)
         h = up * (c + (1 - c).detach())[..., None].to(up.dtype) + xh  # straight-through: x 1, grad into p
-        for blk in self.layers["dec"]:
-            h = blk(h, is_causal=True, position_ids=pos)
+        h = self._run(self.layers["dec"], h, v1, is_causal=True, position_ids=pos)[0]
         return self.norm(h), p, b
 
     def hidden(self, x: torch.Tensor, boundary: torch.Tensor | None = None) -> torch.Tensor:

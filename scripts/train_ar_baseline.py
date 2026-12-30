@@ -37,12 +37,12 @@ def build_model(mc: dict) -> nn.Module:
     blocks and ncm_dec decoder blocks over tokens, n_layers main blocks over chunks of ~ncm_chunk tokens)."""
     if not mc.get("ncm_chunk"):
         return MTPLM(**mc)
-    off = [k for k in ("mtp_depth", "moe_experts", "adaptive_cutoffs", "value_residual", "scaled_residual_init")
-           if mc.get(k)]
+    off = [k for k in ("mtp_depth", "moe_experts", "adaptive_cutoffs", "scaled_residual_init") if mc.get(k)]
     assert not off, f"model.ncm_chunk: set {off} to 0 / null / false (not in HierarchicalNCM)"
     return HierarchicalNCM(mc["vocab_size"], mc["d_model"], mc["n_heads"], mc["n_kv_heads"], mc["ncm_enc"],
                            mc["n_layers"], mc["ncm_dec"], mc["ncm_chunk"], max_seq_len=mc["max_seq_len"],
-                           qk_norm=mc.get("qk_norm", False), ce_chunk=mc.get("ce_chunk", 2048))
+                           qk_norm=mc.get("qk_norm", False), ce_chunk=mc.get("ce_chunk", 2048),
+                           value_residual=bool(mc.get("value_residual")))
 
 
 def load_config(path: str, overrides: list[str]) -> dict:
@@ -498,8 +498,8 @@ def main():
         print(f"[time] step {first} (compile + warmup) {marks[first] - t_start:.1f}s | steady {steady / (N - W):.3f} "
               f"s/step over steps {W + 1}..{N} | {tok_step * (N - W) / steady:,.0f} tok/s")
     print(f"[time] training wall-clock (eval excluded) {train_time:.1f}s for steps {first}..{N}")
-    lam = [(l, b.attn.v_lambda.tolist()) for l, b in enumerate(model.layers) if b.attn.v_lambda is not None] \
-        if isinstance(model, MTPLM) else []  # HierarchicalNCM: no value residual, its layers a ModuleDict
+    stack = model.layers if isinstance(model, MTPLM) else [b for k in ("enc", "main", "dec") for b in model.layers[k]]
+    lam = [(l, b.attn.v_lambda.tolist()) for l, b in enumerate(stack) if b.attn.v_lambda is not None]  # NCM: enc, main, dec
     if lam:  # how much each block leans on block 0's values
         print("[value residual] v_lambda (own v / v1) per block: " + " | ".join(f"{l} {a:.3f}/{b:.3f}" for l, (a, b) in lam))
     if moes:  # how hard load balancing had to push: a wide spread = a router that favours some experts

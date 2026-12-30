@@ -19,8 +19,8 @@ model:
                                 #   shortlist), targets outside it skipped; 0 = full vocabulary
   ncm_chunk: 0                  # > 0: kaen/models/ncm.py HierarchicalNCM, ~this many tokens per chunk (concept);
                                 #   n_layers = its main blocks over chunks; 0 = MTPLM (AR / MTP)
-  ncm_enc: 2                    # NCM: encoder blocks over tokens
-  ncm_dec: 2                    # NCM: decoder blocks over tokens
+  ncm_enc: 1                    # NCM: encoder blocks over tokens (1, main 1, dec 4: the 2026-12-30 local best)
+  ncm_dec: 4                    # NCM: decoder blocks over tokens (its loss gains come from depth here, not in main)
   value_residual: false         # ResFormer: trunk blocks 1.. mix block 0's values in (learned v_lambda, no wd)
   moe_experts: 0                # > 0: trunk FFNs are MoE (DeepSeek-V3 routing, bias-only load balance); 0 = dense
   moe_top_k: 2                  # experts per token

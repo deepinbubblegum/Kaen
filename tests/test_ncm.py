@@ -1,5 +1,5 @@
-"""kaen.models.ncm.HierarchicalNCM: no leak of later tokens, gradients everywhere (router included), extreme
-chunkings, and the ratio loss's minimum at 1 / chunk."""
+"""kaen.models.ncm.HierarchicalNCM: no leak of later tokens or of other rows, gradients everywhere (z_scale
+included), extreme chunkings (the cap on chunks per row), and the ratio loss's minimum at 1 / chunk."""
 import json
 import os
 import sys
@@ -16,14 +16,15 @@ from test_mtp import _train  # noqa: E402
 V, T = 64, 16
 
 
-def tiny(seed: int = 0) -> HierarchicalNCM:
+def tiny(seed: int = 0, vr: bool = False) -> HierarchicalNCM:
     torch.manual_seed(seed)
-    return HierarchicalNCM(V, 32, 4, 2, enc_layers=1, main_layers=2, dec_layers=1, max_seq_len=64)
+    return HierarchicalNCM(V, 32, 4, 2, enc_layers=1, main_layers=2, dec_layers=1, max_seq_len=64, value_residual=vr)
 
 
-def test_causal():
-    """The output at positions <= t ignores the tokens after t: boundaries, chunk padding, main and decoder."""
-    model = tiny().eval()
+@pytest.mark.parametrize("vr", [False, True])
+def test_causal(vr):
+    """The output at positions <= t ignores the tokens after t: boundaries, the cap, main and decoder."""
+    model = tiny(vr=vr).eval()
     g = torch.Generator().manual_seed(1)
     x = torch.randint(0, V, (3, T), generator=g)
     h = model.hidden(x)
@@ -33,8 +34,21 @@ def test_causal():
         torch.testing.assert_close(model.hidden(y)[:, : t + 1], h[:, : t + 1], atol=1e-5, rtol=1e-5)
 
 
-def test_every_param_gets_grad():
-    model = tiny()
+def test_rows_independent():
+    """A row's outputs are the same alone as in a batch, one row of which has a chunk at every position."""
+    model = tiny(vr=True).eval()
+    g = torch.Generator().manual_seed(4)
+    x = torch.randint(0, V, (5, T), generator=g)
+    b = torch.rand(5, T, generator=g) < 0.2
+    b[2] = True
+    h = model.hidden(x, boundary=b)
+    for r in range(5):
+        torch.testing.assert_close(model.hidden(x[r : r + 1], boundary=b[r : r + 1]), h[r : r + 1], atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("vr", [False, True])
+def test_every_param_gets_grad(vr):
+    model = tiny(vr=vr)
     ids = torch.randint(0, V, (4, T + 1), generator=torch.Generator().manual_seed(2))
     loss, acc = model(ids)
     loss.backward()
@@ -44,16 +58,19 @@ def test_every_param_gets_grad():
     assert set(model.last) == {"main"} and set(model.stats) == {"tokens_per_chunk"}
 
 
-def test_extreme_chunkings():
-    """Every position a boundary (chunk length 1) and only position 0 (one chunk per row): finite outputs, and in
-    eval the loss is the CE alone."""
+@pytest.mark.parametrize("cap, k", [(1.25, 8), (4.0, T)])  # K = cap * T / chunk (4) rounded up to 8, at most T
+def test_extreme_chunkings(cap, k):
+    """Every position a boundary (the first K kept: chunks of 1, then one of T - K + 1) and only position 0 (one
+    chunk per row): finite outputs, and in eval the loss is the CE alone."""
     model = tiny().eval()
+    model.cap = cap
     ids = torch.randint(0, V, (2, T + 1), generator=torch.Generator().manual_seed(3))
     x = ids[:, :-1]
-    for b, length in ((torch.ones(2, T, dtype=torch.bool), 1.0), (torch.arange(T).expand(2, T) == 0, float(T))):
+    for b, length in ((torch.ones(2, T, dtype=torch.bool), T / k), (torch.arange(T).expand(2, T) == 0, float(T))):
         assert torch.isfinite(model.hidden(x, boundary=b)).all()
         loss, _ = model(ids, boundary=b)
         assert torch.isfinite(loss) and loss == model.last["main"][0] and model.stats["tokens_per_chunk"] == length
+        assert model._trunk(x, boundary=b)[2].sum(1).tolist() == [min(k, int(T / length))] * 2
 
 
 def test_ratio_loss_min_at_target():
@@ -63,11 +80,12 @@ def test_ratio_loss_min_at_target():
 
 @pytest.mark.slow  # trains in a subprocess (~20 s): pytest -m slow, or the Kaggle CPU notebook
 def test_trainer_and_eval_full_val(tmp_path, monkeypatch):
-    """model.ncm_chunk > 0 through train_ar_baseline.py (Muon on its blocks and router), then eval_full_val.py on its
+    """model.ncm_chunk > 0 through train_ar_baseline.py (Muon on its blocks), then eval_full_val.py on its
     checkpoint: build_model rebuilds it, and the full-val loss matches the trainer's last eval."""
     ck, recs, log = _train(tmp_path, "ncm", 1, 2, "model.ncm_chunk=2", "model.ncm_enc=1", "model.ncm_dec=1",
-                           "model.mtp_depth=0", "train.optimizer=muon")
+                           "model.mtp_depth=0", "train.optimizer=muon", "model.value_residual=true")
     assert "[model] NCM (1 encoder + 2 main blocks over chunks of ~2 tokens + 1 decoder)" in log, log
+    assert "[value residual] v_lambda (own v / v1) per block: 2 " in log and " | 3 " in log, log  # enc 0, main 0: none
     assert " | tokens_per_chunk " in log and " | tokens per chunk " in log, log
     final = [r for r in recs if "val/loss" in r][-1]
     assert final["step"] == 4 and "val/tokens_per_chunk" in final, final
