@@ -5,11 +5,11 @@ One model, one stage, the plain next-token loss (docs/superpowers/specs/2026-12-
   router, no weights of its own: p_t = (1 - cos(x^_t, x^_{t-1})) / 2 (p_0 = 1); a chunk (concept) starts where
   p_t >= 1/2, at most K chunks a row (K = cap * T / chunk rounded up to 8: later boundaries are dropped, which is
   causal; fixed shapes, no host sync)
-  main blocks over the chunks' first vectors only ([B, K], causal, RoPE position = chunk index)
-  smoothing: z_j <- P_j z_j + (1 - P_j) z_{j-1} (P_j = p at chunk j's start) of RMSNorm(z), one [K, K] matrix per
-  row, times z_scale (per channel, from 0.1: main's output enters the decoder small)
+  main blocks over the chunks' first vectors only ([B, K], causal, RoPE position = chunk index), then RMSNorm and
+  z_scale (per channel, from 0.1: main's output enters the decoder small); no EMA smoothing (H-Net's: no loss change
+  here without it, and 0.3 ms less)
   each token takes its chunk's z (which has seen tokens up to the chunk's first one), times a straight-through
-  confidence (forward 1, gradient into the router), plus x^ -> decoder blocks -> norm -> tied head.
+  confidence (forward 1, gradient into p, so into the encoder), plus x^ -> decoder blocks -> norm -> tied head.
 Training adds the ratio loss that pulls the boundary rate to 1 / chunk. Every output at position t depends on
 tokens <= t only, so its CE is an exact NLL, comparable with an AR model's.
 
@@ -26,6 +26,11 @@ per chunk (ratio weight 0.01), lr 6e-3, z_scale from 0.3, main's output into eve
 encoder's values, RoPE at main = token positions, + the previous chunk's mean at main's input. Worse: encoder 0
 (4.1969). 3000 steps: AR 3.9405, this 3.9582 (+0.018), main 4 3.9568. Wall time per step of 32 x 256 (3060, fp16,
 Muon): AR 99.7 ms, 1.61 GB; this 97.3 ms, 1.58 GB.
+Later probes (the same setup): fixed chunks of 4 (no router) 4.1802, so the dynamic boundaries are worth ~0.011; no
+smoothing 4.1678; enc 2 + dec 3 4.1739; a second main after decoder block 2 4.1848 (its own weights) / 4.1699 (main's);
+enc 1 + main + dec 5 (6 token blocks) 4.1571, 4.1576 with main = encoder block 0's weights (22.03M): AR's loss and
+params at 105.0 ms per step vs AR's 99.3. Main's worth shrinks as the token blocks deepen: at 22M over BPE tokens
+this NCM sits on AR's loss-vs-time line, not below it.
 K depends on T: train and evaluate at the same T (a prefix of a row can cap differently from the row).
 """
 from __future__ import annotations
@@ -97,12 +102,7 @@ class HierarchicalNCM(nn.Module):
         put = torch.where(b, cid + torch.arange(B, device=x.device)[:, None] * K, B * K).flatten()  # B * K: a spare
         z = xh.new_zeros(B * K + 1, d).index_copy(0, put, xh.flatten(0, 1))[:-1].view(B, K, d)
         z = self._run(self.layers["main"], z, is_causal=True, position_ids=torch.arange(K, device=x.device))[0]
-        P = p.new_ones(B * K + 1).index_copy(0, put, p.flatten())[:-1].view(B, K)  # empty chunks: P = 1, after all
-        # smoothing as A @ z, A[j, i] = P_i prod_{k = i+1..j} (1 - P_k) for i <= j: cumsums of logs, in fp32
-        S = torch.log((1 - P).clamp_min(1e-6)).cumsum(1)
-        tri = torch.ones(K, K, dtype=torch.bool, device=x.device).tril()
-        A = P[:, None, :] * torch.exp((S[:, :, None] - S[:, None, :]).masked_fill(~tri, float("-inf")))
-        z = (torch.bmm(A, F.rms_norm(z.float(), (d,), eps=1e-6)) * self.z_scale).to(xh.dtype)
+        z = F.rms_norm(z, (d,), eps=1e-6) * self.z_scale.to(z.dtype)
         up = z.gather(1, cid[..., None].expand(-1, -1, d))
         c = torch.where(b, p, 1 - p)
         h = up * (c + (1 - c).detach())[..., None].to(up.dtype) + xh  # straight-through: x 1, grad into p
