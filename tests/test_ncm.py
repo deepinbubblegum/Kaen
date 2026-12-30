@@ -10,7 +10,7 @@ import torch
 sys.path[:0] = [os.path.join(os.path.dirname(__file__), ".."), os.path.join(os.path.dirname(__file__), "..", "scripts"),
                 os.path.dirname(__file__)]
 import eval_full_val  # noqa: E402
-from kaen.models.ncm import HierarchicalNCM, ratio_loss  # noqa: E402
+from kaen.models.ncm import HierarchicalNCM, ncm_greedy, ratio_loss  # noqa: E402
 from test_mtp import _train  # noqa: E402
 
 V, T = 64, 16
@@ -76,6 +76,27 @@ def test_extreme_chunkings(cap, k):
 def test_ratio_loss_min_at_target():
     f = torch.linspace(0.05, 0.95, 19)
     assert abs(f[ratio_loss(f, f, 4.0).argmin()].item() - 0.25) < 1e-6
+
+
+@pytest.mark.parametrize("enc_identity, cap", [(False, 1.25), (True, 0.5), (True, 4.0)])
+def test_greedy_matches_forward(enc_identity, cap):
+    """ncm_greedy (KV caches, main only at new chunks) = the argmax of a full forward over prompt + output[:-1], with
+    as many chunks. enc_identity: the encoder adds nothing, so neighbours' cos ~ 0 and a random prompt has many chunks
+    (cap 0.5: more than K = 8, the cap drops some)."""
+    torch.manual_seed(0)
+    model = HierarchicalNCM(V, 32, 4, 2, enc_layers=1, main_layers=1, dec_layers=2, max_seq_len=64,
+                            value_residual=True).eval()
+    model.cap = cap
+    if enc_identity:
+        with torch.no_grad():
+            for n, w in model.layers["enc"].named_parameters():
+                if "norm" not in n and "lambda" not in n:
+                    w.zero_()
+    prompt = torch.randint(0, V, (1, 30), generator=torch.Generator().manual_seed(4))
+    out, st = ncm_greedy(model, prompt, 20)
+    seq = torch.cat([prompt, out[:, :-1]], 1)
+    assert torch.equal(model.lm_head(model.hidden(seq)).argmax(-1)[:, 29:], out)
+    assert st["chunks"] == int(model._trunk(seq)[2].sum()) > (st["K"] == 8) * 7, st
 
 
 @pytest.mark.slow  # trains in a subprocess (~20 s): pytest -m slow, or the Kaggle CPU notebook

@@ -30,7 +30,10 @@ Later probes (the same setup): fixed chunks of 4 (no router) 4.1802, so the dyna
 smoothing 4.1678; enc 2 + dec 3 4.1739; a second main after decoder block 2 4.1848 (its own weights) / 4.1699 (main's);
 enc 1 + main + dec 5 (6 token blocks) 4.1571, 4.1576 with main = encoder block 0's weights (22.03M): AR's loss and
 params at 105.0 ms per step vs AR's 99.3. Main's worth shrinks as the token blocks deepen: at 22M over BPE tokens
-this NCM sits on AR's loss-vs-time line, not below it.
+this NCM sits on AR's loss-vs-time line, not below it. And not by its chunks: ratio weight 0 left one chunk a row
+(main sees token 0 only, its output a vector for the whole row) at 4.1659, as good as any chunking; chunk 2 4.1659,
+chunk 3 4.1686. Decoding (ncm_greedy, batch 1, fp16, 3060, 1500-step checkpoints): 132.5 tok/s and 642 KiB of KV at
+255 tokens vs AR's 118.8 tok/s and 765 KiB (scripts/bench_ncm_decode.py).
 K depends on T: train and evaluate at the same T (a prefix of a row can cap differently from the row).
 """
 from __future__ import annotations
@@ -41,6 +44,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ..utils.kv_cache import KVCache
 from .blocks import RMSNorm, TransformerBlock
 from .mtp import _part_loss
 
@@ -122,3 +126,59 @@ class HierarchicalNCM(nn.Module):
         acc = hits.float().mean()
         self.last, self.stats = {"main": (ce.detach(), acc.detach())}, {"tokens_per_chunk": b.numel() / b.sum()}
         return (ce + self.ratio_weight * ratio if self.training else ce), acc
+
+
+def _step(blocks, x: torch.Tensor, start: int, cache: KVCache, v1: torch.Tensor | None = None):
+    """blocks over x at positions start.. (cache: exactly 0 .. start-1, appended to) -> (x, v1): v1 = the first
+    block's values of these tokens unless given (value_residual)."""
+    T = x.shape[1]
+    pos = torch.arange(start, start + T, device=x.device)
+    mask = torch.ones(T, start + T, dtype=torch.bool, device=x.device).tril(start) if start and T > 1 else None
+    for l, blk in enumerate(blocks):
+        x, kv = blk(x, attn_mask=mask, is_causal=start == 0, position_ids=pos, past_kv=cache.get(l) if start else None,
+                    return_kv=True, **({"v1": v1} if blk.attn.v_lambda is not None else {}))
+        cache.append(l, kv)
+        v1 = kv[1] if v1 is None else v1
+    return x, v1
+
+
+@torch.no_grad()
+def ncm_greedy(model: HierarchicalNCM, prompt: torch.Tensor, max_new: int) -> tuple[torch.Tensor, dict]:
+    """prompt [1, P] -> ([1, max_new] greedy tokens, stats). Per new token: the encoder and decoder blocks on it,
+    the main blocks only when it starts a chunk. The outputs equal model.hidden's argmax over the final sequence
+    (prompt + output[:-1], its K from that length)."""
+    P = prompt.shape[1]
+    L = P + max_new - 1
+    K = min(L, math.ceil(L * model.cap / model.chunk / 8) * 8)
+    d = model.tok_emb.embedding_dim
+    caches = {k: KVCache(len(model.layers[k])) for k in ("enc", "main", "dec")}
+    xh, v1 = _step(model.layers["enc"], model.tok_emb(prompt), 0, caches["enc"])
+    xn = F.rms_norm(xh, (d,), eps=1e-6)
+    cos = (xn[:, 1:] * xn[:, :-1]).sum(-1, dtype=torch.float32) / d
+    p = torch.cat([cos.new_ones(1, 1), ((1 - cos) / 2).clamp(0, 1)], 1)
+    b = p >= 0.5
+    b[:, 0] = True
+    cid = b.long().cumsum(1) - 1
+    b, cid = b & (cid < K), cid.clamp_max(K - 1)
+    n = int(b.sum())
+    z = _step(model.layers["main"], xh[b][None], 0, caches["main"])[0]
+    z = F.rms_norm(z, (d,), eps=1e-6) * model.z_scale.to(z.dtype)
+    up = z.gather(1, cid[..., None].expand(-1, -1, d))
+    c = torch.where(b, p, 1 - p)
+    h = _step(model.layers["dec"], up * (c + (1 - c))[..., None].to(up.dtype) + xh, 0, caches["dec"], v1)[0]
+    zcur, xprev = z[:, -1:], xn[:, -1:]
+    out = [model.lm_head(model.norm(h[:, -1:])).argmax(-1)]
+    for t in range(P, L):
+        xh, v1 = _step(model.layers["enc"], model.tok_emb(out[-1]), t, caches["enc"])
+        xn = F.rms_norm(xh, (d,), eps=1e-6)
+        p = ((1 - (xn * xprev).sum(-1, dtype=torch.float32) / d) / 2).clamp(0, 1)
+        new = bool(p >= 0.5) and n < K
+        if new:  # one host sync per token: the branch
+            z = _step(model.layers["main"], xh, n, caches["main"])[0]
+            zcur, n = F.rms_norm(z, (d,), eps=1e-6) * model.z_scale.to(z.dtype), n + 1
+        c = p if new else 1 - p
+        h = _step(model.layers["dec"], zcur * (c + (1 - c))[..., None].to(zcur.dtype) + xh, t, caches["dec"], v1)[0]
+        out.append(model.lm_head(model.norm(h)).argmax(-1))
+        xprev = xn
+    kv = sum(t.numel() * t.element_size() for c in caches.values() for kvl in c.layers if kvl for t in kvl)
+    return torch.cat(out, 1), {"chunks": n, "kv_bytes": kv, "K": K}
