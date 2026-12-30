@@ -221,7 +221,8 @@ class FakeSubprocess:  # pip / version probe of P2s: never touch this machine's 
 # DEV sections written for older Settings defaults run on round 14's (the last ones they all passed on), then their own
 DEV_OFF = ('DEV_FP32 = DEV_PROFILE = []\nDEV_XBENCH = {}\nDEV_EQTIME = {}\n'  # round 19-21's lane extras, v1 and round
            'DEV_CFG = "configs/mtp_v2b_kaggle_t4x2.yaml"\nDEV_FROM_STEP = 4500\n'  # 20's 7161-step input: off before them
-           'DEV_DATA = {}\nDEV_CONTROL = {}\nDEV_NCM_DECODE = ()\n')  # round 24's: one dataset, no control lane; round 29's decode bench
+           'DEV_DATA = {}\nDEV_CONTROL = {}\nDEV_NCM_DECODE = ()\n'  # round 24's: one dataset, no control lane; round 29's decode bench
+           'DEV_SEC_PER_STEP = 3\n')  # the lane timeout per step before round 30's 497M
 DEV_BASE = DEV_OFF + ('DEV_N = DEV_FROM_STEP = 4500\nAR_ARGS = ["model.mtp_depth=0", "train.eval_every=500", "train.seed=1338"]\n'
             'DEV_GPU0_ARGS = AR_ARGS + ["train.max_steps=5000"]\n'
             'DEV_GPU1_ARGS = AR_ARGS + ["train.optimizer=muon", "train.muon_ns_dtype=fp16"]\nDEV_PROFILE = DEV_PROFILE_FP32 = []\n')
@@ -1157,11 +1158,14 @@ assert re.search(r"\ngpu1  \|   \d\.\d{4} \| [+-]\d\.\d{4} \| +7161 \|", txt), t
 assert "DEV 2lane gpu0: v1 7161 steps | --set " in txt and "\ncontrol " not in txt, txt
 assert d28["bench"] == {} and d28["inputs"] == {}, d28
 
-print("\n================ DEV 2lane, the Settings defaults (round 29: AR | NCM v2 at 22M) ================")
+print("\n================ DEV 2lane, round 29 (AR | NCM v2 at 22M; never run: skipped for round 30) ================")
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    d29 = phase("DEV", f'DATASETS = {{"v2": "{V2}"}}\nTOKENIZERS = {{"v2": "{TOK_A}"}}', base=None)  # the Settings as they are
+    d29 = phase("DEV", f'DATASETS = {{"v2": "{V2}"}}\nTOKENIZERS = {{"v2": "{TOK_A}"}}\nDEV_N = 7161\n'
+                f'DEV_CFG = "configs/mtp_mini_kaggle_t4x2.yaml"\nV1 = {V1!r}\nDEV_GPU0_ARGS = V1 + {recipe!r}\n'
+                f'DEV_GPU1_ARGS = V1 + {recipe + ["model.ncm_chunk=4", "model.n_layers=1"]!r}\n'
+                'DEV_NCM_DECODE = ("gpu0", "gpu1")', base=False)  # round 29's Settings
 print(buf.getvalue())
 c, txt = dict(CMDS), buf.getvalue()
 assert LANES[-2:] == [{"0": ["gpu0", "gpu0_sources"], "1": ["gpu1", "gpu1_sources"]}, {"0": ["ncm_decode"]}], LANES[-2:]
@@ -1177,5 +1181,25 @@ assert not any(x.startswith("model.ncm") for x in c["gpu0"]), c["gpu0"]  # gpu0:
 assert re.search(r"\ngpu1  \|   \d\.\d{4} \| [+-]\d\.\d{4} \| +7161 \|", txt), txt  # "- AR": NCM - AR, equal tokens
 assert "DEV 2lane gpu0: v1 7161 steps | --set " in txt and "\ncontrol " not in txt, txt
 assert d29["bench"] == {} and d29["inputs"] == {}, d29
+
+print("\n================ DEV 2lane, the Settings defaults (round 30: MoE 500M, lr 4e-3 | 2e-3) ================")
+CMDS.clear()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    d30 = phase("DEV", f'DATASETS = {{"v2": "{V2}"}}\nTOKENIZERS = {{"v2": "{TOK_A}"}}', base=None)  # the Settings as they are
+print(buf.getvalue())
+c, txt = dict(CMDS), buf.getvalue()
+assert LANES[-2:] == [{"0": ["gpu0", "gpu0_sources"], "1": ["gpu1", "gpu1_sources"]}, {}], LANES[-2:]  # no decode bench
+assert all(d30["status"].values()) and len(c) == 4, (sorted(c), d30["status"])
+for n in ("gpu0", "gpu1"):
+    assert c[n][c[n].index("--config") + 1] == "configs/kaen_moe500m_t4x2.yaml", c[n]
+    for item in ("train.max_steps=563", "train.save_every=0", "train.decay_frac=0.4", "train.warmup_steps=40",
+                 "train.eval_every=188", "train.seed=1338", "model.mtp_depth=0"):  # the lane's items win over DEVSET's
+        assert last(c[n], item.split("=")[0]) == item, (n, item, c[n])
+    assert TIMEOUTS[n] == 12 * 563 and last(c[n], "data.train_bin") == "data.train_bin=/x/train.bin", (TIMEOUTS[n], c[n])
+assert not any(x.startswith("train.lr=") for x in c["gpu0"]), c["gpu0"]  # gpu0: the config's lr 4e-3
+assert last(c["gpu1"], "train.lr") == "train.lr=2e-3" and last(c["gpu1"], "train.min_lr") == "train.min_lr=2e-4", c["gpu1"]
+assert re.search(r"\ngpu1  \|   \d\.\d{4} \| [+-]\d\.\d{4} \| +563 \|", txt), txt  # gpu1 - gpu0, equal tokens
+assert d30["bench"] == {} and d30["inputs"] == {}, d30
 
 print("\nDRY RUN OK")
