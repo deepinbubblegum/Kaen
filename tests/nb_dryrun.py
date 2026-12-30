@@ -221,7 +221,7 @@ class FakeSubprocess:  # pip / version probe of P2s: never touch this machine's 
 # DEV sections written for older Settings defaults run on round 14's (the last ones they all passed on), then their own
 DEV_OFF = ('DEV_FP32 = DEV_PROFILE = []\nDEV_XBENCH = {}\nDEV_EQTIME = {}\n'  # round 19-21's lane extras, v1 and round
            'DEV_CFG = "configs/mtp_v2b_kaggle_t4x2.yaml"\nDEV_FROM_STEP = 4500\n'  # 20's 7161-step input: off before them
-           'DEV_DATA = {}\nDEV_CONTROL = {}\n')  # round 24's: one dataset, no control lane before it
+           'DEV_DATA = {}\nDEV_CONTROL = {}\nDEV_NCM_DECODE = ()\n')  # round 24's: one dataset, no control lane; round 29's decode bench
 DEV_BASE = DEV_OFF + ('DEV_N = DEV_FROM_STEP = 4500\nAR_ARGS = ["model.mtp_depth=0", "train.eval_every=500", "train.seed=1338"]\n'
             'DEV_GPU0_ARGS = AR_ARGS + ["train.max_steps=5000"]\n'
             'DEV_GPU1_ARGS = AR_ARGS + ["train.optimizer=muon", "train.muon_ns_dtype=fp16"]\nDEV_PROFILE = DEV_PROFILE_FP32 = []\n')
@@ -1135,11 +1135,15 @@ assert re.search(r"\ngpu1  \|   \d\.\d{4} \| [+-]\d\.\d{4} \| +7161 \|", txt), t
 assert "DEV 2lane gpu1: v1 7161 steps | --set " in txt and "\ncontrol " not in txt, txt
 assert d27["bench"] == {} and d27["inputs"] == {}, d27
 
-print("\n================ DEV 2lane, the Settings defaults (round 28: NCM chunk 2 | NCM chunk 4 + 4 decoder blocks, 22M) ================")
+print("\n================ DEV 2lane, round 28 (NCM chunk 2 | NCM chunk 4 + 4 decoder blocks, 22M) ================")
 CMDS.clear()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    d28 = phase("DEV", f'DATASETS = {{"v2": "{V2}"}}\nTOKENIZERS = {{"v2": "{TOK_A}"}}', base=None)  # the Settings as they are
+    d28 = phase("DEV", f'DATASETS = {{"v2": "{V2}"}}\nTOKENIZERS = {{"v2": "{TOK_A}"}}\nDEV_N = 7161\n'
+                f'DEV_CFG = "configs/mtp_mini_kaggle_t4x2.yaml"\nV1 = {V1!r}\nRECIPE = {recipe!r}\n'
+                'NCM = ["model.value_residual=false", "model.n_layers=8"]\nDEV_GPU0_ARGS = V1 + RECIPE + NCM + '
+                '["model.ncm_chunk=2"]\nDEV_GPU1_ARGS = V1 + RECIPE + NCM + ["model.ncm_chunk=4", "model.ncm_dec=4"]',
+                base=False)  # round 28's Settings
 print(buf.getvalue())
 c, txt = dict(CMDS), buf.getvalue()
 assert LANES[-2:] == [{"0": ["gpu0", "gpu0_sources"], "1": ["gpu1", "gpu1_sources"]}, {}], LANES[-2:]  # NCM: no MTP bench
@@ -1152,5 +1156,26 @@ for n, a in (("gpu0", ncm + ["model.ncm_chunk=2"]), ("gpu1", ncm + ["model.ncm_c
 assert re.search(r"\ngpu1  \|   \d\.\d{4} \| [+-]\d\.\d{4} \| +7161 \|", txt), txt  # gpu1 - gpu0 (both "AR" to the harness)
 assert "DEV 2lane gpu0: v1 7161 steps | --set " in txt and "\ncontrol " not in txt, txt
 assert d28["bench"] == {} and d28["inputs"] == {}, d28
+
+print("\n================ DEV 2lane, the Settings defaults (round 29: AR | NCM v2 at 22M) ================")
+CMDS.clear()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    d29 = phase("DEV", f'DATASETS = {{"v2": "{V2}"}}\nTOKENIZERS = {{"v2": "{TOK_A}"}}', base=None)  # the Settings as they are
+print(buf.getvalue())
+c, txt = dict(CMDS), buf.getvalue()
+assert LANES[-2:] == [{"0": ["gpu0", "gpu0_sources"], "1": ["gpu1", "gpu1_sources"]}, {"0": ["ncm_decode"]}], LANES[-2:]
+assert all(d29["status"].values()) and len(c) == 5, (sorted(c), d29["status"])  # + the decode bench after both lanes
+assert c["ncm_decode"][1:] == ["scripts/bench_ncm_decode.py", f"{OUT}/checkpoints/DEV/gpu0/ckpt.pt",
+                               f"{OUT}/checkpoints/DEV/gpu1/ckpt.pt", "/x/val.bin", "20", "64", "192"], c["ncm_decode"]
+assert "scripts/bench_ncm_decode.py, gpu0 vs gpu1 (batch 1, fp16, GPU0):" in txt, txt
+for n, a in (("gpu0", recipe), ("gpu1", recipe + ["model.ncm_chunk=4", "model.n_layers=1"])):
+    assert last(c[n], "data.train_bin") == "data.train_bin=/x/train.bin" and c[n][-len(a) - 2:] == V1 + a, c[n]
+    assert last(c[n], "train.max_steps") == "train.max_steps=7161" and TIMEOUTS[n] == 3 * 7161, (c[n], TIMEOUTS[n])
+    assert c[f"{n}_sources"][3:7] == ["--sources", V2, "--tokenizer", TOK_A], c[f"{n}_sources"]
+assert not any(x.startswith("model.ncm") for x in c["gpu0"]), c["gpu0"]  # gpu0: the AR trainer path
+assert re.search(r"\ngpu1  \|   \d\.\d{4} \| [+-]\d\.\d{4} \| +7161 \|", txt), txt  # "- AR": NCM - AR, equal tokens
+assert "DEV 2lane gpu0: v1 7161 steps | --set " in txt and "\ncontrol " not in txt, txt
+assert d29["bench"] == {} and d29["inputs"] == {}, d29
 
 print("\nDRY RUN OK")
