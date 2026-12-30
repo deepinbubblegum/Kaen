@@ -155,6 +155,19 @@ def test_scoreboard_counts_only_the_routed_experts():
     assert total > sum(p.numel() for p in dense.parameters())
 
 
+def test_moe500m_config_is_497m_at_100m_per_token():
+    """configs/kaen_moe500m_t4x2.yaml: the user's 500M model (MoE, 2026-12-31), 256 rows of 256 tokens a step."""
+    from train_ar_baseline import build_model, load_config
+    cfg = load_config(os.path.join(sb.ROOT, "configs", "kaen_moe500m_t4x2.yaml"), [])
+    with torch.device("meta"):
+        m = build_model(cfg["model"])
+    total, used = sb.compute_params(m, m.lm_head.weight)
+    assert (round(total / 1e6, 1), round(used / 1e6, 1)) == (497.2, 100.8)
+    tc = cfg["train"]
+    assert tc["batch_size"] * tc["grad_accum"] * tc["seq_len"] == 65536 and tc["seq_len"] == 256
+    assert tc["amp_dtype"] == "auto"
+
+
 def test_static_decoder_refuses_moe():
     with pytest.raises(AssertionError, match="MoE"):
         StaticDecoder(tiny(0, moe_experts=4).eval(), 8, cuda_graph=False)

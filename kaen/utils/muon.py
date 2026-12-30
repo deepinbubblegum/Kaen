@@ -18,6 +18,8 @@ import math
 import torch
 from torch.optim._muon import DEFAULT_A, DEFAULT_B, DEFAULT_C, EPS  # torch's (Keller Jordan's) quintic
 
+STACK_CAP = 2**26  # elements one Newton-Schulz call stacks at most (a shape with more params is split)
+
 
 def newton_schulz(g: torch.Tensor, steps: int = 5, dtype: torch.dtype | None = None) -> torch.Tensor:
     """torch.optim.Muon's orthogonalization of each matrix of g [n, rows, cols]: about U V^T of its SVD (singular
@@ -40,7 +42,8 @@ def ns_dtype_for(device: torch.device) -> torch.dtype:
 
 class Muon(torch.optim.Optimizer):
     """Nesterov momentum, Newton-Schulz, decoupled weight decay lr x weight_decay (as AdamW's), and the update
-    scaled by lr x 0.2 sqrt(max(rows, cols)). Params with no grad are left alone (no momentum, no decay)."""
+    scaled by lr x 0.2 sqrt(max(rows, cols)). Params with no grad are left alone (no momentum, no decay).
+    step() overwrites each p.grad with its Nesterov update: no fp32 copy of every grad (2 GB at 497M params)."""
 
     def __init__(self, params, lr: float = 1e-3, weight_decay: float = 0.1, momentum: float = 0.95,
                  nesterov: bool = True, ns_steps: int = 5, ns_dtype: torch.dtype | None = None):
@@ -60,13 +63,19 @@ class Muon(torch.optim.Optimizer):
             lr, m, grads = group["lr"], group["momentum"], [p.grad for p in ps]
             bufs = [self.state[p].setdefault("momentum_buffer", torch.zeros_like(p)) for p in ps]
             torch._foreach_lerp_(bufs, grads, 1 - m)
-            ups = torch._foreach_lerp(grads, bufs, m) if group["nesterov"] else bufs
+            if group["nesterov"]:
+                torch._foreach_lerp_(grads, bufs, m)  # in place: the trainer drops the grads after the step
+            ups = grads if group["nesterov"] else bufs
             torch._foreach_mul_(ps, 1 - lr * group["weight_decay"])
             by_shape: dict = {}
             for p, u in zip(ps, ups):
                 by_shape.setdefault(p.shape, []).append((p, u))
             for shape, pu in by_shape.items():
-                pp, uu = zip(*pu)
-                g = torch.stack(uu)
-                o = newton_schulz(g.flatten(0, -3), group["ns_steps"], self.ns_dtype).view(g.shape).to(pp[0].dtype)
-                torch._foreach_add_(list(pp), list(o.unbind()), alpha=-lr * 0.2 * math.sqrt(max(shape[-2:])))
+                per = max(1, STACK_CAP // math.prod(shape))
+                for i in range(0, len(pu), per):
+                    pp, uu = zip(*pu[i : i + per])
+                    g = torch.stack(uu)
+                    o = newton_schulz(g.flatten(0, -3), group["ns_steps"], self.ns_dtype).view(g.shape)
+                    del g
+                    torch._foreach_add_(list(pp), list(o.to(pp[0].dtype).unbind()),
+                                        alpha=-lr * 0.2 * math.sqrt(max(shape[-2:])))

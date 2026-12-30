@@ -1,5 +1,6 @@
 """Muon (kaen/utils/muon.py) and the trainer's AdamW + Muon pair: make_optimizer's split, optimizer_step under
 GradScaler, one schedule, checkpoints."""
+import math
 import os
 import sys
 
@@ -7,6 +8,7 @@ import pytest
 import torch
 from torch.optim._muon import DEFAULT_A, DEFAULT_B, DEFAULT_C, EPS, _zeropower_via_newtonschulz
 
+from kaen.utils import muon
 from kaen.utils.muon import Muon, newton_schulz, ns_dtype_for
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
@@ -113,6 +115,62 @@ def test_fp16_newton_schulz_normalizes_in_fp32_and_beats_bf16(dev):
                     g16 = g.half()  # the other order: normalized in fp16, after the cast
                     naive = err(newton_schulz(g16 / g16.norm(dim=(-2, -1), keepdim=True).clamp(min=EPS)), ref)
                     assert naive > 0.5, (kind, shape, scale, naive)
+
+
+@torch.no_grad()
+def reference_step(opt: Muon):
+    """Muon.step before the memory-lean change (the Nesterov update as a copy of the grads, one stack per shape)."""
+    for group in opt.param_groups:
+        ps = [p for p in group["params"] if p.grad is not None]
+        lr, m, grads = group["lr"], group["momentum"], [p.grad for p in ps]
+        bufs = [opt.state[p].setdefault("momentum_buffer", torch.zeros_like(p)) for p in ps]
+        torch._foreach_lerp_(bufs, grads, 1 - m)
+        ups = torch._foreach_lerp(grads, bufs, m) if group["nesterov"] else bufs
+        torch._foreach_mul_(ps, 1 - lr * group["weight_decay"])
+        by_shape: dict = {}
+        for p, u in zip(ps, ups):
+            by_shape.setdefault(p.shape, []).append((p, u))
+        for shape, pu in by_shape.items():
+            pp, uu = zip(*pu)
+            g = torch.stack(uu)
+            o = newton_schulz(g.flatten(0, -3), group["ns_steps"], opt.ns_dtype).view(g.shape).to(pp[0].dtype)
+            torch._foreach_add_(list(pp), list(o.unbind()), alpha=-lr * 0.2 * math.sqrt(max(shape[-2:])))
+
+
+@pytest.mark.parametrize("nesterov", [True, False])
+@pytest.mark.parametrize("cap", [2**26, 1000, 1])
+def test_lean_step_matches_the_stacked_reference(monkeypatch, cap, nesterov):
+    monkeypatch.setattr(muon, "STACK_CAP", cap)  # 1000 splits each shape's stack; 1: one param per Newton-Schulz call
+    g = torch.Generator().manual_seed(0)
+    shapes = [(16, 24, 32)] * 5 + [(24, 24)] * 3 + [(40, 24)]
+    a = [torch.nn.Parameter(torch.randn(s, generator=g)) for s in shapes]
+    b = [torch.nn.Parameter(p.detach().clone()) for p in a]
+    oa, ob = (Muon(x, lr=0.02, ns_steps=3, nesterov=nesterov) for x in (a, b))
+    for _ in range(3):
+        for x, y in zip(a, b):
+            x.grad = torch.randn(x.shape, generator=g)
+            y.grad = x.grad.clone()
+        oa.step()
+        reference_step(ob)
+    assert all(torch.allclose(x, y, atol=1e-6, rtol=0) for x, y in zip(a, b))
+
+
+@needs_cuda
+def test_step_peak_memory_is_not_a_copy_of_the_grads(monkeypatch):
+    """At 497M the old step's fp32 copy of every grad (+ one stack per shape) took it from 6 to 10.5 GB."""
+    monkeypatch.setattr(muon, "STACK_CAP", 2**20)
+    ps = [torch.nn.Parameter(torch.randn(16, 512, 512, device="cuda")) for _ in range(8)]  # 128 MB of fp32
+    opt = Muon(ps, lr=0.02, ns_steps=3, ns_dtype=torch.float16)
+    for _ in range(2):  # the first step allocates the momentum buffers
+        for p in ps:
+            p.grad = torch.randn_like(p)
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        opt.step()
+        torch.cuda.synchronize()
+    param_bytes = sum(p.numel() * 4 for p in ps)
+    assert torch.cuda.max_memory_allocated() - before < 0.5 * param_bytes
 
 
 def test_make_optimizer_puts_only_the_block_matrices_on_muon():
