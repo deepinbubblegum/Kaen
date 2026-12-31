@@ -360,6 +360,43 @@ Conclusion for NCM over BPE tokens at 22M:
 - Decode at this size is bound by kernel latency: graph AR v1 takes 0.72 ms per token, of which the head is 77 us.
   No formula moves that ceiling much.
 
+## Round 32 (prepared, not run): NCM against AR at 500M
+
+At 22M every fair control put NCM on an AR of the same token blocks. Round 32 asks whether that still holds at
+Kaen's 500M scale, where main's 2 blocks over chunks are cheap next to 11 token blocks.
+
+Two lanes, one T4 each, same data (kaen-data-v2), seed and steps:
+- GPU0: AR, 11 blocks. Block 0 is dense and 10 are MoE (16 experts, top 2). 424.8M params, 94.5M per token.
+- GPU1: NCM. 1 dense encoder block, 2 dense main blocks over chunks of ~4 tokens, and 10 MoE decoder blocks.
+  437.4M params, 107.1M per token.
+
+The two lanes differ only by NCM's concept path. They train 4,000 steps of 256 rows (262M tokens). Round 30 took
+~5.7 s/step on a T4, so a lane takes ~6.5 h. The verdict compares val loss at equal steps and at the lanes' own
+train time (the trainer's [time] lines).
+
+Decode is not measured: neither graph decoder runs MoE. The fast bench after training may fail on these lanes.
+
+Run it after round 31's last session, in a fresh notebook version (inputs: kaen-data-v2 only). Settings:
+
+    PHASE = "DEV"
+    GIT_REF = {"P0": "fe48a09", "P1": "fe48a09", "DEV": "8c8a3e5"}.get(PHASE, "a26a0c7")
+    DATA = "v2"
+    DEV_MODE = "2lane"
+    DEV_CFG = "configs/kaen_moe500m_t4x2.yaml"
+    DEV_N = 4000
+    DEV_SEC_PER_STEP = 10      # a lane's timeout: 4000 x 10 s = 11.1 h
+    R32 = ["model.mtp_depth=0", "train.seed=1338", "train.warmup_steps=200", "train.decay_frac=0.4",
+           "train.eval_every=1000", "train.save_every=0"]
+    DEV_GPU0_ARGS = R32 + ["model.n_layers=11", "model.moe_dense_first=1"]
+    DEV_GPU1_ARGS = R32 + ["model.ncm_chunk=4", "model.ncm_enc=1", "model.n_layers=2", "model.ncm_dec=10"]
+    DEV_NCM_DECODE = ()
+    DEV_DATA, DEV_CONTROL = {}, {}
+
+Reading the result:
+- NCM below AR by more than ~0.01 at equal time: the concept path pays at this scale, and NCM deserves its decode
+  work (an MoE graph decoder).
+- Within ~0.01: the 22M verdict holds at 500M. Close the token-level NCM line.
+
 ## Probe 2 (not run): the trunk over chunks
 
 Each group of K input tokens is compressed into one trunk position (concat of the K embeddings, then a linear map).
