@@ -11,6 +11,8 @@ Outcome in brief:
   - It is exact.
   - At 22M it beats AR at equal training time on two seeds.
   - At decode it reads 2.1x (exact greedy) to 4.7x (sampling) fewer head rows.
+- NCM itself (fixes 1-5 below): no formula made its concepts carry usable information. NCM v2 is a 5-block AR in loss,
+  and slower than one to train and to decode.
 
 ## What the measured limits say about the mathematics
 
@@ -289,6 +291,31 @@ k - 1, which is causal. The model option is pool.
 - It ties the dense-head AR (-0.003 / +0.007).
 - It still trails AR with the same head by 0.018-0.020, NCM's old gap. The head lifts both models alike; the concept
   path adds nothing.
+
+**5. Decode with the two-level head, and NCM against a shallower AR.**
+
+NCMStaticDecoder now runs the two-level head as exact greedy:
+- One graph runs the decoder blocks and the head cluster. It reports which tail clusters could beat the head's best
+  token, through pinned memory as the chunk flag.
+- The host replays the graph for those tails plus the next token's encoder.
+- The embedding comes from one precomputed table.
+
+Setup: 22M probe checkpoints at 1500 steps, 100,000 rows, seed 1338. Batch-1 greedy, CUDA graphs, fp16, 3060.
+20 prompts of 64 + 192 tokens.
+
+| model | val loss | train time | decode loop | tok/s vs AR 6 |
+|---|---|---|---|---|
+| AR, 6 blocks | 4.1851 | 159 s | 449.4 us/token | 1.000 |
+| AR, 5 blocks | 4.2050 | 142 s | 394.1 us/token | 1.142 |
+| NCM v2 | 4.2002 | 153 s | 420.7 us/token | 1.050 |
+| NCM v2, two-level head | 4.2352 | 121 s | 421.3 us/token | 1.040 |
+
+- The two-level head saves NCM no decode time. Its tails are read on 26% and 25% of tokens, but the second host
+  round trip per token (~25 us measured) and the extra small kernels cost what the smaller reads save. A component
+  bench had predicted -21 us per token; end to end it is +0.6 us.
+- A plain 5-block AR matches NCM v2's loss (+0.005), trains 7% faster and decodes 9% faster.
+- So NCM v2 is not below the AR frontier at this size. It is a point on it, the 5-block one, paid for with a router,
+  a main stack and a host sync per token.
 
 Conclusion for NCM over BPE tokens at 22M:
 

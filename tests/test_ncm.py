@@ -182,7 +182,7 @@ def test_window_limits_the_token_blocks_to_recent_tokens():
     h, g = m.hidden(x), m.hidden(y)
     torch.testing.assert_close(g[:, 12:], h[:, 12:])  # 2 blocks of window 3 reach 4 tokens back: 8 + 4 = 12
     assert not torch.allclose(g[:, 11], h[:, 11])  # 11 still sees token 7
-    with pytest.raises(AssertionError, match="window / pool / adaptive"):
+    with pytest.raises(AssertionError, match="window / pool"):
         ncm_greedy(m, x[:1, :4], 2)
     m.z_scale.data.fill_(0.1)  # main back on: still causal
     h = m.hidden(x)
@@ -214,5 +214,44 @@ def test_adaptive_head_gives_the_exact_nll():
     lp = m.vocab.log_probs(m.hidden(ids[:, :-1]))  # an exact distribution over all V tokens
     torch.testing.assert_close(lp.exp().sum(-1), torch.ones(2, T))
     torch.testing.assert_close(ce, -lp.gather(-1, ids[:, 1:, None]).mean())
-    with pytest.raises(AssertionError, match="adaptive"):
-        ncm_greedy(m, ids[:1, :4], 2)
+
+
+@pytest.mark.parametrize("graph", [False, pytest.param(True, marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA graphs need CUDA"))])
+def test_static_decoder_two_level_head_equals_ncm_greedy(graph):
+    """With the two-level head the decoder reads a tail cluster only when its probability beats the head's best
+    token (the host reads which, as the chunk flag), and still gives the full distribution's argmax: on random
+    states (every set of tails read, reads that lose), and as ncm_greedy's tokens (exact greedy). The projections
+    are permutations, so the decoder's precomputed embedding table is bit-exact."""
+    torch.manual_seed(0)
+    dev = "cuda" if graph else "cpu"
+    m = HierarchicalNCM(V, 32, 4, 2, 1, 1, 2, max_seq_len=64, value_residual=True, adaptive_cutoffs=[8, 24],
+                        adaptive_div=1).eval()
+    g = torch.Generator().manual_seed(17)  # its greedy runs: one reads no tail, one both at every step
+    with torch.no_grad():
+        m.vocab.set_rank(torch.randint(0, 100, (V,), generator=g).float())
+        for t, std in zip(m.vocab.tables, (0.3, 1, 1)):  # flat head, peaked tails
+            t.weight.normal_(0, std, generator=g)
+        m.vocab.cluster.normal_(0, 0.5, generator=g)
+        for p in m.vocab.projs:
+            p.weight.copy_(torch.eye(32)[torch.randperm(32, generator=g)])
+    m = m.to(dev)
+    dec = NCMStaticDecoder(m, 20, cuda_graph=graph)
+    masks, lost = set(), 0
+    with torch.no_grad():
+        for h in (torch.randn(300, 1, 1, 32, generator=g) * 3).to(dev):
+            mask = int(dec._head(h))
+            tok = dec._pick(mask)
+            assert int(tok) == int(m.vocab.log_probs(m.norm(h)).argmax(-1)), mask
+            masks.add(mask)
+            lost += mask > 0 and int(m.vocab.rank[tok]) < 8
+    assert masks == {0, 1, 2, 3} and lost > 0, (masks, lost)
+    reads = tails = 0
+    for seed in (4, 5):
+        prompt = torch.randint(0, V, (1, 30), generator=torch.Generator().manual_seed(seed)).to(dev)
+        ref, st_ref = ncm_greedy(m, prompt, 20)
+        out, st = dec(prompt)
+        assert torch.equal(out, ref) and (st["chunks"], st["K"]) == (st_ref["chunks"], st_ref["K"]), (out, ref)
+        reads += sum(st["tail_reads"])
+        tails += int((m.vocab.rank[out] >= 8).sum())
+    assert 0 < reads < 2 * 2 * 19 and tails > 0, (reads, tails)  # tails read on one run, not on the other

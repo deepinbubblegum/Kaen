@@ -37,13 +37,14 @@ class NCMStaticDecoder(StaticDecoder):
 
     def __init__(self, model: HierarchicalNCM, max_new: int, *, dtype: torch.dtype | None = None,
                  cuda_graph: bool | None = None, max_len: int | None = None):
-        assert not model.window and not model.pool and model.vocab is None, "NCMStaticDecoder: no window / pool / adaptive"
-        self.m, self.N = model, max_new
-        dev = self.dev = model.lm_head.weight.device
+        assert not model.window and not model.pool, "NCMStaticDecoder: no window / pool support"
+        self.m, self.N, v = model, max_new, model.vocab
+        emb_w = v.tables[0].weight if v is not None else model.tok_emb.weight
+        dev = self.dev = emb_w.device
         self.graph = dev.type == "cuda" if cuda_graph is None else cuda_graph
         assert not self.graph or dev.type == "cuda", "CUDA graphs need the model on CUDA"
-        self.cd = cd = dtype or model.lm_head.weight.dtype
-        self.hdt = model.tok_emb.weight.dtype
+        self.cd = cd = dtype or emb_w.dtype
+        self.hdt = emb_w.dtype
         self.lin_w = {m: m.weight.to(cd) for m in model.modules() if isinstance(m, nn.Linear)}
         self.stacks = {k: list(model.layers[k]) for k in ("enc", "main", "dec")}
         blocks = [b for s in self.stacks.values() for b in s]
@@ -62,7 +63,7 @@ class NCMStaticDecoder(StaticDecoder):
         kv = lambda k: tuple(torch.zeros(1, a0.n_kv_heads, self.slots[k], a0.head_dim, dtype=cd, device=dev)  # noqa: E731
                              for _ in range(2))
         self.kv = {k: [kv(k) for _ in s] for k, s in self.stacks.items()}
-        d = model.tok_emb.embedding_dim
+        d = model.z_scale.shape[0]
         L = lambda: torch.zeros(1, dtype=torch.long, device=dev)  # noqa: E731
         self.tok, self.pos, self.n, self.K = L(), L(), L(), L()  # next input / its position / chunks so far / cap
         self.outs = torch.zeros(self.S, dtype=torch.long, device=dev)  # outs[t]: the token after position t
@@ -70,7 +71,23 @@ class NCMStaticDecoder(StaticDecoder):
         self.xh, self.xprev, self.zcur = h(), h(), h()  # this token's encoding, the last one's normed, chunk output
         self.thr = torch.full((1,), THR, device=dev)  # the router's threshold on cos; -inf once n reaches K
         self.dec_v1 = bool(self.stacks["enc"]) and bool(self.lam1)  # the decoder mixes in the encoder's v1
-        self.w_head = self.lin_w[model.lm_head]
+        if v is None:
+            self.w_head, self.emb = self.lin_w[model.lm_head], model.tok_emb
+        else:  # the two-level head: its head cluster in one graph, the tails the host picks in the next
+            self.w_head = v._head_weight().to(cd)
+            self.w_down = [p.weight.to(cd) for p in v.projs]
+            self.w_tail = [t.weight.to(cd) for t in v.tables[1:]]
+            self.c0, self.lo, self.nt = v.bounds[1], v.bounds[1:-1], len(v.projs)
+            self.id_of = torch.empty_like(v.rank).index_copy_(0, v.rank, torch.arange(len(v.rank), device=dev))
+            with torch.no_grad():  # one gather per token, not a lookup in every cluster
+                table = model.embed(torch.arange(len(v.rank), device=dev))
+            self.emb = lambda ids: table[ids]  # noqa: E731
+            self.hx = torch.zeros(1, d, dtype=cd, device=dev)  # the normed state the tails read
+            self.hb, self.hr = torch.zeros(1, device=dev), torch.zeros(1, dtype=torch.long, device=dev)  # best so far
+            self.hc = torch.zeros(self.nt, device=dev)  # the tail clusters' log-probabilities
+            self.pow2 = 2 ** torch.arange(self.nt, device=dev)
+            self.reads = torch.zeros(self.nt, dtype=torch.long, device=dev)
+            self.hbox = torch.zeros(1, dtype=torch.long, pin_memory=dev.type == "cuda")  # pos << nt + tails to read
         self.box = torch.zeros(1, dtype=torch.long, pin_memory=dev.type == "cuda")  # 2 * pos + chunk start
         self.rope_cs = torch.zeros(2, 1, 1, a0.head_dim, dtype=cd, device=dev)  # this token's _ctx: cos | sin, bias
         self.bias = torch.zeros(self.G, self.S, dtype=torch.float32, device=dev)
@@ -101,7 +118,7 @@ class NCMStaticDecoder(StaticDecoder):
         torch.index_select(self.cos, 0, self.pos, out=self.rope_cs[0].view(1, -1))  # _ctx(pos), in place
         torch.index_select(self.sin, 0, self.pos, out=self.rope_cs[1].view(1, -1))
         self.bias.zero_().masked_fill_(self.arS > self.pos, float("-inf"))
-        xh = self._stack("enc", self.m.tok_emb(self.tok)[None], self.pos, ctx=self.tok_ctx)
+        xh = self._stack("enc", self.emb(self.tok)[None], self.pos, ctx=self.tok_ctx)
         d = xh.shape[-1]
         xn = F.rms_norm(xh, (d,), eps=1e-6)
         cos = (xn * self.xprev).sum(-1, dtype=torch.float32) / d  # ncm_greedy's, bit for bit
@@ -122,24 +139,62 @@ class NCMStaticDecoder(StaticDecoder):
         self.outs.index_copy_(0, self.pos, self.tok)
         self.pos.add_(1)
 
+    def _head(self, h: torch.Tensor) -> torch.Tensor:
+        """Head cluster of the two-level head on h [1, 1, d]: its best token and the tail clusters' log-probabilities
+        to hx / hb / hr / hc; -> the bits of the tails that could beat that token (log p(cluster) > its)."""
+        x = self.m.norm(h).to(self.cd)[0]
+        lp = torch.log_softmax(F.linear(x, self.w_head).float(), -1)[0]
+        b, r = lp[: self.c0].max(-1, keepdim=True)
+        self.hx.copy_(x), self.hb.copy_(b), self.hr.copy_(r), self.hc.copy_(lp[self.c0:])
+        return ((lp[self.c0:] > b) * self.pow2).sum()
+
+    def _pick(self, mask: int) -> torch.Tensor:
+        """The greedy token [1] given the tails in mask (any skipped tail's tokens are <= its cluster's
+        log-probability <= the best head token's)."""
+        best, r = self.hb, self.hr
+        for i in range(self.nt):
+            if mask >> i & 1:
+                v, j = torch.log_softmax(F.linear(self.hx @ self.w_down[i], self.w_tail[i]).float(), -1).max(-1)
+                v = self.hc[i] + v
+                take = v > best
+                best, r = torch.where(take, v, best), torch.where(take, j + self.lo[i], r)
+                self.reads[i] += 1
+        return self.id_of[r]
+
+    def _dec_head(self):
+        h = self._stack("dec", self.zcur + self.xh, self.pos, self._enc_v1(self.pos), self.tok_ctx)
+        self.hbox.copy_((self.pos << self.nt) + self._head(h), non_blocking=True)  # captured D2H
+
+    def _tail_step(self, mask: int):
+        self.tok.copy_(self._pick(mask))
+        self.outs.index_copy_(0, self.pos, self.tok)
+        self.pos.add_(1)
+
     def _build(self):
         self.n.zero_()  # the warm-up runs main whatever the flag: slot 0, never past the cap (the next prefill resets)
         super()._build()
 
     def _segments(self) -> dict:
-        return {"enc": [self._enc_step], "main": [self._main_step], "dec": [self._dec_step],
-                "de": [self._dec_step, self._enc_step]}
+        if self.m.vocab is None:
+            return {"enc": [self._enc_step], "main": [self._main_step], "dec": [self._dec_step],
+                    "de": [self._dec_step, self._enc_step]}
+        segs = {"enc": [self._enc_step], "main": [self._main_step], "dh": [self._dec_head]}
+        for k in range(2**self.nt):  # t: the tails, then the next token's enc; f: the last token's tails
+            segs[f"t{k}"] = [lambda k=k: self._tail_step(k), self._enc_step]
+            segs[f"f{k}"] = [lambda k=k: self._tail_step(k)]
+        return segs
 
     # ------------------------------------------------------------------ decoding
     def _prefill(self, prompt: torch.Tensor):
         """The prompt as ncm_greedy reads it, and the first new token."""
         P, m = prompt.shape[1], self.m
         L = P + self.N - 1
-        assert max(L, P + 3) <= self.S, "max_len too short for prompt + max_new (or the capture's warm-up steps)"
+        warm = 2 if m.vocab is None else 2 ** (self.nt + 1)  # the steps the capture's warm-up takes
+        assert max(L, P + 1 + warm) <= self.S, "max_len too short for prompt + max_new (or the capture's warm-up steps)"
         K = min(L, math.ceil(L * m.cap / m.chunk / 8) * 8)
         pos = torch.arange(P, device=self.dev)
         ctx = self._ctx(pos)
-        xh = self._stack("enc", m.tok_emb(prompt[0])[None], pos, ctx=ctx)
+        xh = self._stack("enc", self.emb(prompt[0])[None], pos, ctx=ctx)
         d = xh.shape[-1]
         xn = F.rms_norm(xh, (d,), eps=1e-6)
         cos = (xn[:, 1:] * xn[:, :-1]).sum(-1, dtype=torch.float32) / d
@@ -150,7 +205,13 @@ class NCMStaticDecoder(StaticDecoder):
         z = self._chunk_out(self._stack("main", xh[b][None], torch.arange(n, device=self.dev)))
         up = z.gather(1, cid[..., None].expand(-1, -1, d))  # x the straight-through factor: exactly 1
         h = self._stack("dec", up + xh, pos, self._enc_v1(pos), ctx)
-        self.outs[P - 1:P] = self._main_logits(h[:, -1:])[0].argmax(-1)
+        if m.vocab is None:
+            self.outs[P - 1:P] = self._main_logits(h[:, -1:])[0].argmax(-1)
+        else:
+            self._head(h[:, -1:])
+            self.outs[P - 1:P] = self._pick(2**self.nt - 1)
+            self.reads.zero_()
+            self.hbox.zero_()
         self.tok.copy_(self.outs[P - 1:P])
         self.pos.fill_(P)
         self.n.fill_(n)
@@ -161,21 +222,31 @@ class NCMStaticDecoder(StaticDecoder):
         self.box.zero_()  # no copy in flight: int(b.sum()) synced the stream
         self.P = P
 
-    def _flag(self, i: int) -> bool:
-        """Whether decode step i's token (position P + i - 1) starts a chunk, once its enc piece has reported it."""
-        want, spins = self.P + i - 1, 0
-        while (v := int(self.box[0])) >> 1 != want:
+    def _read(self, box: torch.Tensor, want: int, bits: int) -> int:
+        """The low bits of box, once a piece has reported position want in the rest (spin on pinned memory)."""
+        spins = 0
+        while (v := int(box[0])) >> bits != want:
             spins += 1
             if spins % 100_000 == 0:  # the copy cannot still be in flight after a sync: a lost step is a bug
                 torch.cuda.synchronize(self.dev)
-                assert int(self.box[0]) >> 1 == want, f"enc of position {want} never reported (box {int(self.box[0])})"
-        return bool(v & 1)
+                assert int(box[0]) >> bits == want, f"position {want} never reported (box {int(box[0])})"
+        return v & ((1 << bits) - 1)
+
+    def _flag(self, i: int) -> bool:
+        """Whether decode step i's token (position P + i - 1) starts a chunk, once its enc piece has reported it."""
+        return bool(self._read(self.box, self.P + i - 1, 1))
 
     def _decode(self):
-        g = self.graphs
+        g, two = self.graphs, self.m.vocab is not None
         g["enc"]()
         for i in range(1, self.N):
             if self._flag(i):  # this token starts a chunk: its main step before its decoder
                 g["main"]()
-            g["de" if i < self.N - 1 else "dec"]()
-        return self.outs[self.P - 1:self.P - 1 + self.N].clone()[None], {"chunks": int(self.n), "K": int(self.K)}
+            if not two:
+                g["de" if i < self.N - 1 else "dec"]()
+                continue
+            g["dh"]()
+            g[("t" if i < self.N - 1 else "f") + str(self._read(self.hbox, self.P + i - 1, self.nt))]()
+        out = self.outs[self.P - 1:self.P - 1 + self.N].clone()[None]
+        st = {"chunks": int(self.n), "K": int(self.K)}
+        return (out, {**st, "tail_reads": self.reads.tolist()}) if two else (out, st)

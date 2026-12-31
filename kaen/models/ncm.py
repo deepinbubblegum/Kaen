@@ -194,17 +194,22 @@ def _step(blocks, x: torch.Tensor, start: int, cache: KVCache, v1: torch.Tensor 
 
 
 @torch.no_grad()
+def _greedy(model: HierarchicalNCM, h: torch.Tensor) -> torch.Tensor:
+    x = model.norm(h)
+    return (model.vocab.log_probs(x) if model.vocab is not None else model.lm_head(x)).argmax(-1)
+
+
 def ncm_greedy(model: HierarchicalNCM, prompt: torch.Tensor, max_new: int) -> tuple[torch.Tensor, dict]:
     """prompt [1, P] -> ([1, max_new] greedy tokens, stats). Per new token: the encoder and decoder blocks on it,
     the main blocks only when it starts a chunk. The outputs equal model.hidden's argmax over the final sequence
     (prompt + output[:-1], its K from that length)."""
-    assert not model.window and not model.pool and model.vocab is None, "ncm_greedy: no window / pool / adaptive"
+    assert not model.window and not model.pool, "ncm_greedy: no window / pool support"
     P = prompt.shape[1]
     L = P + max_new - 1
     K = min(L, math.ceil(L * model.cap / model.chunk / 8) * 8)
-    d = model.tok_emb.embedding_dim
+    d = model.z_scale.shape[0]
     caches = {k: KVCache(len(model.layers[k])) for k in ("enc", "main", "dec")}
-    xh, v1 = _step(model.layers["enc"], model.tok_emb(prompt), 0, caches["enc"])
+    xh, v1 = _step(model.layers["enc"], model.embed(prompt), 0, caches["enc"])
     xn = F.rms_norm(xh, (d,), eps=1e-6)
     cos = (xn[:, 1:] * xn[:, :-1]).sum(-1, dtype=torch.float32) / d
     p = torch.cat([cos.new_ones(1, 1), ((1 - cos) / 2).clamp(0, 1)], 1)
@@ -219,9 +224,9 @@ def ncm_greedy(model: HierarchicalNCM, prompt: torch.Tensor, max_new: int) -> tu
     c = torch.where(b, p, 1 - p)
     h = _step(model.layers["dec"], up * (c + (1 - c))[..., None].to(up.dtype) + xh, 0, caches["dec"], v1)[0]
     zcur, xprev = z[:, -1:], xn[:, -1:]
-    out = [model.lm_head(model.norm(h[:, -1:])).argmax(-1)]
+    out = [_greedy(model, h[:, -1:])]
     for t in range(P, L):
-        xh, v1 = _step(model.layers["enc"], model.tok_emb(out[-1]), t, caches["enc"])
+        xh, v1 = _step(model.layers["enc"], model.embed(out[-1]), t, caches["enc"])
         xn = F.rms_norm(xh, (d,), eps=1e-6)
         p = ((1 - (xn * xprev).sum(-1, dtype=torch.float32) / d) / 2).clamp(0, 1)
         new = bool(p >= 0.5) and n < K
@@ -230,7 +235,7 @@ def ncm_greedy(model: HierarchicalNCM, prompt: torch.Tensor, max_new: int) -> tu
             zcur, n = F.rms_norm(z, (d,), eps=1e-6) * model.z_scale.to(z.dtype), n + 1
         c = p if new else 1 - p
         h = _step(model.layers["dec"], zcur * (c + (1 - c))[..., None].to(zcur.dtype) + xh, t, caches["dec"], v1)[0]
-        out.append(model.lm_head(model.norm(h)).argmax(-1))
+        out.append(_greedy(model, h))
         xprev = xn
     kv = sum(t.numel() * t.element_size() for c in caches.values() for kvl in c.layers if kvl for t in kvl)
     return torch.cat(out, 1), {"chunks": n, "kv_bytes": kv, "K": K}

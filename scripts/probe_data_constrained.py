@@ -124,19 +124,21 @@ def main():
     ap.add_argument("--adaptive-cutoffs", default="", help="AR: AdaptiveVocab head, e.g. 2048,8192")
     ap.add_argument("--adaptive-div", type=int, default=2, help="AR: tail cluster i has dim d_model // div**i")
     ap.add_argument("--seq-len", type=int, default=256)
+    ap.add_argument("--n-layers", type=int, default=6, help="AR / MDLM / CLM: blocks")
     ap.add_argument("--lr", type=float, default=4e-3)
     ap.add_argument("--decay-frac", type=float, default=0.4)
     ap.add_argument("--seed", type=int, default=1338)
     ap.add_argument("--train-bin", default="data/train.bin")
     ap.add_argument("--val-bin", default="data/val.bin")
     ap.add_argument("--out", default="")
+    ap.add_argument("--save", default="", help="the trained model's state_dict here (for decode benchmarks)")
     args = ap.parse_args()
 
     dev, row = torch.device("cuda"), args.seq_len + 1
     train = rows_of(args.train_bin, args.rows, row, args.seed).to(dev)
     val = rows_of(args.val_bin, args.val_rows, row, None).to(dev)
     torch.manual_seed(args.seed)
-    shape = dict(vocab_size=32768, d_model=384, n_layers=6, n_heads=6, n_kv_heads=2, max_seq_len=1024,
+    shape = dict(vocab_size=32768, d_model=384, n_layers=args.n_layers, n_heads=6, n_kv_heads=2, max_seq_len=1024,
                  qk_norm=True, value_residual=True)
     cuts = [int(c) for c in args.adaptive_cutoffs.split(",")] if args.adaptive_cutoffs else None
     if args.objective == "clm":
@@ -197,6 +199,8 @@ def main():
         print(f"[probe] decode reads of the two-level head: {head_reads(model, val, args.batch)}")
     best = min(log, key=lambda r: r["val"])
     print(f"[probe] {args.objective}: best val {best['val']:.4f} at step {best['step']} (epoch {best['epoch']:.1f})")
+    if args.save:
+        torch.save(model.state_dict(), args.save)
     if args.out:
         with open(args.out, "w") as f:
             json.dump({"args": vars(args), "log": log}, f, indent=1)
