@@ -17,6 +17,14 @@ NCM vs AR, 2026-12-30, 48,000 rows (12.3M tokens), 1500 steps = one epoch, val a
   AR (22.0M)                              4.9011 / 4.5416 / 4.1801
   NCM enc 2 + main 8 + dec 2, chunk 4     5.5256 / 4.8134 / 4.3822, val tokens per chunk 4.00 / 6.02 / 3.92
       (31.8M): 0.20 behind at the end (0.62 at 500, 0.27 at 1000). Times not comparable: a game shared the GPU.
+--objective clm (kaen/models/clm.py), 2026-12-31: the next K tokens jointly through a latent per chunk; results in
+docs/superpowers/specs/2026-12-31-concept-latent-design.md (K=4: +1.16 over AR at best, line stopped).
+--adaptive-cutoffs 2048,8192 vs the dense head, 2026-12-31, 100,000 rows, val at the run's end, same GPU alone:
+  equal steps, 1500:            AR 4.1838 (160 s)  adaptive 4.2485 (120 s, 13.88M params): 1.33x faster per step
+  equal time, ~160 s:           AR 4.1838 (1500)   adaptive 4.1519 (2000 steps)  -0.032
+  equal time, ~320 s:           AR 3.9645 (3000)   adaptive 3.9902 (3990 steps)  +0.026 (1.3 epochs: some rows twice)
+  The equal-time lead turns into a loss by ~320 s, as on 2026-12-29 (0.108 at 100 s, 0.040 at 200 s). At Kaen MoE
+  500M's shape the head is ~25% of the per-token FLOPs, not ~57%: 0.934 -> 0.892 s/step (-4.5%) on this 3060.
 """
 import argparse
 import json
@@ -28,9 +36,11 @@ import time
 import torch
 
 sys.path[:0] = [os.path.join(os.path.dirname(__file__), ".."), os.path.dirname(__file__)]
+from kaen.models.clm import ChunkLatentLM  # noqa: E402
 from kaen.models.mdlm import MaskedDiffusionLM  # noqa: E402
 from kaen.models.mtp import MTPLM  # noqa: E402
 from kaen.models.ncm import HierarchicalNCM  # noqa: E402
+from kaen.utils.shortlist import token_counts  # noqa: E402
 from train_ar_baseline import lr_lambda, make_optimizer, optimizer_step  # noqa: E402
 
 
@@ -64,7 +74,7 @@ def val_per_token(model, objective: str, val: torch.Tensor, batch: int, k: int) 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--objective", choices=["ar", "mdlm", "ncm"], required=True)
+    ap.add_argument("--objective", choices=["ar", "mdlm", "ncm", "clm"], required=True)
     ap.add_argument("--rows", type=int, default=2000, help="unique train rows (of seq_len + 1 tokens)")
     ap.add_argument("--steps", type=int, default=2000)
     ap.add_argument("--eval-every", type=int, default=250)
@@ -75,6 +85,13 @@ def main():
     ap.add_argument("--main", type=int, default=8, help="NCM: main blocks (over chunks)")
     ap.add_argument("--dec", type=int, default=2, help="NCM: decoder blocks (over tokens)")
     ap.add_argument("--chunk", type=float, default=4.0, help="NCM: target tokens per chunk (ratio loss)")
+    ap.add_argument("--chunk-k", type=int, default=4, help="CLM: tokens per step (one joint chunk)")
+    ap.add_argument("--dz", type=int, default=64, help="CLM: latent size per chunk")
+    ap.add_argument("--no-latent", action="store_true", help="CLM: independent marginals (no z)")
+    ap.add_argument("--dec-layers", type=int, default=2, help="CLM: residual MLPs of the chunk decoder")
+    ap.add_argument("--kl-warm", type=int, default=0, help="CLM: training KL weight 0 -> 1 over these steps (eval: 1)")
+    ap.add_argument("--prior-mix", type=int, default=1, help="CLM: Gaussians in the prior p(z | h)")
+    ap.add_argument("--adaptive-cutoffs", default="", help="AR: AdaptiveVocab head, e.g. 2048,8192 (div 2)")
     ap.add_argument("--seq-len", type=int, default=256)
     ap.add_argument("--lr", type=float, default=4e-3)
     ap.add_argument("--decay-frac", type=float, default=0.4)
@@ -90,10 +107,18 @@ def main():
     torch.manual_seed(args.seed)
     shape = dict(vocab_size=32768, d_model=384, n_layers=6, n_heads=6, n_kv_heads=2, max_seq_len=1024,
                  qk_norm=True, value_residual=True)
-    if args.objective == "ncm":
+    if args.objective == "clm":
+        model = ChunkLatentLM(args.chunk_k, args.dz, not args.no_latent, args.dec_layers, kl_warm=args.kl_warm,
+                              prior_mix=args.prior_mix, **shape)
+    elif args.objective == "ncm":
         model = HierarchicalNCM(32768, 384, 6, 2, args.enc, args.main, args.dec, args.chunk, max_seq_len=1024)
     else:
-        model = MTPLM(**shape, ce_backend="custom_chunked") if args.objective == "ar" else MaskedDiffusionLM(**shape)
+        cuts = [int(c) for c in args.adaptive_cutoffs.split(",")] if args.adaptive_cutoffs else None
+        assert not cuts or args.objective == "ar", "--adaptive-cutoffs: AR only"
+        model = (MTPLM(**shape, ce_backend="custom_chunked", adaptive_cutoffs=cuts) if args.objective == "ar"
+                 else MaskedDiffusionLM(**shape))
+        if cuts:
+            model.vocab.set_rank(token_counts(args.train_bin, 32768))
     model = model.to(dev)
     tc = {"lr": args.lr, "min_lr": args.lr / 10, "warmup_steps": min(150, args.steps // 10), "max_steps": args.steps,
           "schedule": "wsd", "decay_frac": args.decay_frac, "weight_decay": 0.1, "betas": [0.9, 0.95],
@@ -129,7 +154,8 @@ def main():
             run, n_run = 0.0, 0
             print(f"step {step:5d} | epoch {rec['epoch']:6.1f} | train {rec['train']:.4f} | val {v:.4f} "
                   f"({math.exp(v):,.0f} ppl) | {rec['time']:.0f}s"
-                  + (f" | val tokens per chunk {model.stats['tokens_per_chunk']:.2f}" if args.objective == "ncm" else ""),
+                  + (f" | val tokens per chunk {model.stats['tokens_per_chunk']:.2f}" if args.objective == "ncm" else "")
+                  + ("".join(f" | {k} {v:.4f}" for k, v in model.stats.items()) if args.objective == "clm" else ""),
                   flush=True)
     best = min(log, key=lambda r: r["val"])
     print(f"[probe] {args.objective}: best val {best['val']:.4f} at step {best['step']} (epoch {best['epoch']:.1f})")
