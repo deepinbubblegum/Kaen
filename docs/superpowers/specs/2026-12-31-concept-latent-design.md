@@ -1,7 +1,16 @@
-# NCM-Z: a chain rule over concepts, with a latent per concept
+# Concepts in time or concepts at the output: a formula for NCM's limits
 
-Status: proposal + first probe (2026-12-31). The user's /goal: "a new formula that fixes NCM's limits", and "maybe it
-was wrong from the start: I mean the mathematics".
+Status: probes done on 2026-12-31. The user's /goal: "a new formula that fixes NCM's limits", and "maybe it was wrong
+from the start: I mean the mathematics".
+
+Outcome in one paragraph:
+
+- Concepts in time fail at the token level. That covers a latent per chunk (NCM-Z, below) and compute by difficulty
+  (early exit), and a bound explains why.
+- Concepts at the output hold: p(x | h) = p(class | h) * p(x | class, h), with full-width tables.
+  - It is exact.
+  - At 22M it beats AR at equal training time on two seeds.
+  - At decode it reads 2.1x (exact greedy) to 4.7x (sampling) fewer head rows.
 
 ## What the measured limits say about the mathematics
 
@@ -114,9 +123,114 @@ softmax (AdaptiveVocab, model.adaptive_cutoffs) was retested with today's recipe
 comparison is like for like. Numbers are in scripts/probe_data_constrained.py's docstring.
 
 - At 22M it is 1.33x faster per step. At equal time it wins by 0.032 at ~160 s but loses by 0.026 at ~320 s.
-- At 500M's shape it saves only 4.5% of the step: 0.934 vs 0.892 s/step on the 3060.
+- At 500M's shape it saves only 6.4% of a real step: 5.06 vs 4.74 s/step on the 3060. A step there is 256 rows
+  as 16 micro-batches of 16. With 32-row micro-batches the dense head sits at 11.4 of 12 GB and spills into host
+  memory (8.9 s/step), so that measurement is invalid.
 
-Off for Kaen MoE 500M: a 37,300-step run is far past the point where the lead turns into a loss.
+With div 2 (the tail clusters at d/2 and d/4) it is off for Kaen MoE 500M. A 37,300-step run is far past the point
+where the lead turns into a loss. The next section removes that cause.
+
+## The formula that holds: concept classes at the output, at full width
+
+    p(x | h) = p(c | h) * p(x | c, h),    c = the frequency cluster of x
+
+- Head cluster: tokens of rank < 2048, plus one logit per tail cluster.
+- Tail clusters: ranks 2048-8191 and 8192-32767, each with its own softmax.
+- Every table keeps d_model, so div = 1: no token loses capacity. That loss of capacity was the suspected cause of
+  div 2's late reversal.
+- The NLL stays exact, so the comparison with AR is like for like.
+- Training computes a tail cluster's logits only for the tokens whose target is in it.
+
+22M, today's recipe, 100,000 rows, val at the run's end. The local 3060 ran alone.
+
+| run | AR | two-level, div 1 | delta |
+|---|---|---|---|
+| equal steps, 1500 (seed 1338) | 4.1838 (160 s) | 4.2152 (127 s) | +0.031, 1.26x faster per step |
+| equal time ~320 s, seed 1338 | 3.9645 (3000 steps) | 3.9433 (3780 steps) | -0.021 |
+| equal time ~320 s, seed 1339 | 3.9596 (3000 steps) | 3.9460 (3780 steps) | -0.014 |
+
+At ~320 s, div 2 was +0.026 and div 1 is -0.014 to -0.021. Both div 1 runs went 1.2 epochs over the 100,000 rows,
+against AR's 0.96, which counts against them.
+
+Decode, from the seed-1339 model on the val positions:
+
+- An exact greedy decoder must read tail cluster i only when p(c_i | h) beats the best head token's probability; no
+  token inside can win otherwise. It reads tail clusters 1 and 2 at 47% and 45% of steps: 15,898 rows per token
+  against the dense head's 32,768.
+- A sampler draws c first, then reads only that cluster: 7,012 rows per token.
+
+One-token head time on the 3060 (fp16 matvec, eager, CUDA events), using those read rates:
+
+| d_model | dense head | exact greedy | sampling |
+|---|---|---|---|
+| 384 (22M) | 82 us | 68 us (1.2x) | 42 us (2.0x) |
+| 768 (500M's width) | 158 us | 95 us (1.7x) | 51 us (3.1x) |
+
+At 500M's shape a training step is 5.0% faster (4.81 vs 5.06 s, the same 16 x 16 setup as above). The head is only
+25% of that model's work, so the training gain there is small. The decode gain is not.
+
+How it fixes NCM's measured limits:
+
+- **Below AR's loss-vs-time line.** It is, at 22M, on two seeds. NCM never was.
+- **The head-read ceiling.** NCM's decode was capped at ~1.07x AR, with the head read alone at 77 us. The two-level
+  head cuts that read 1.2-3.1x.
+- **No loss gap by construction.** Concepts at the output do not commit future tokens, so there is no total
+  correlation to lose. The token-level pass (and its fresh context) stays.
+
+What it does not fix:
+
+- KV size, which is unchanged.
+- A training speed-up at 500M worth more than ~5%.
+- In a CUDA-graph decoder the conditional tail read needs a host sync, or equal-size clusters picked by a gathered
+  index. Not built yet.
+- Seeds: two, at one length. A 500M check is still owed.
+
+## Compute by difficulty: the early-exit ceiling
+
+NCM's router was meant to spend the deep path only where it is needed. The cleanest test of that idea needs no
+chunks: let each token stop at the first layer where its own prediction is confident.
+
+Setup:
+
+- A tuned lens per inner layer: a d x d map, starting as the identity, then the final norm and the tied head. It is
+  trained on a frozen checkpoint.
+- 512 val rows, teacher forced. This is optimistic, because deeper layers still see every token.
+- A token exits at the first layer whose exit distribution has entropy below tau.
+
+Results on checkpoints/ar_2700 (22M, 6 layers):
+
+- Exit CE by layer: 7.85, 7.59, 6.87, 6.66, 6.47, then 4.53 for the full model. A 2000-step lens matches a 300-step
+  lens, so the lens is not undertrained.
+- At +0.017 nats, only 2.9% of the layers are saved (5.9% of tokens exit early).
+- At +0.06 nats, only 6.8% of the layers are saved.
+
+Few tokens are easy at the token level. That fits the chunk results: the tokens inside a chunk depend strongly on
+each other (1.6 nats per token at K=4), yet each still carries a lot of new information. BPE has already done the
+easy compression, which is H-Net's byte-to-word chunking.
+
+## Why NCM cannot beat AR at the token level
+
+Suppose a model commits K tokens per network evaluation, without a token-by-token pass, from a latent z and a
+decoder that is factorised given z. With the true posterior and an ideal decoder, its loss per token exceeds AR's
+by
+
+    (1/K) * E[ TC(x_1..x_K | z, h) ]
+
+where TC(x | z, h) = sum_j H(x_j | z, h) - H(x | z, h) is the dependence left between the chunk's tokens once z is
+known. A training ELBO adds its own slack on top.
+
+- With no z this is TC(x | h). Measured (independent head minus AR): about 1.6 nats per token at K=4.
+- A z rich enough to name the chunk drives it to 0. But the learned latent carried only 0.6-0.75 nats per token,
+  and cut the excess to 1.16 at best.
+
+(TC(x | z) >= TC(x) - I(z; x) does not hold in general: if all K tokens copy one bit, one bit of z removes K - 1
+bits of TC.)
+
+There are two ways out:
+
+- Do not commit, and keep a token-level pass. That is NCM v2: +0.01-0.02, but no saving.
+- Commit only what is verified, i.e. speculative decoding. Its loss is AR's exactly. Kaen measured this at length
+  with MTP heads on frozen trunks: 1.58x on v2-B, but on v1 the tokens per forward sit at break-even (rounds 13-21).
 
 ## Probe 2 (not run): the trunk over chunks
 

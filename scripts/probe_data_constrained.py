@@ -24,7 +24,11 @@ docs/superpowers/specs/2026-12-31-concept-latent-design.md (K=4: +1.16 over AR a
   equal time, ~160 s:           AR 4.1838 (1500)   adaptive 4.1519 (2000 steps)  -0.032
   equal time, ~320 s:           AR 3.9645 (3000)   adaptive 3.9902 (3990 steps)  +0.026 (1.3 epochs: some rows twice)
   The equal-time lead turns into a loss by ~320 s, as on 2026-12-29 (0.108 at 100 s, 0.040 at 200 s). At Kaen MoE
-  500M's shape the head is ~25% of the per-token FLOPs, not ~57%: 0.934 -> 0.892 s/step (-4.5%) on this 3060.
+  500M's shape the head is ~25% of the per-token FLOPs, not ~57%: 5.06 -> 4.74 s/step (-6.4%) on this 3060
+  (256 rows a step as 16 x 16; 32-row micro-batches spill the dense head's 11.4 GB into host memory).
+--adaptive-div 1 (full-width clusters, 22.32M params), same rows: 1500 steps 4.2152 (127 s, 1.26x faster per step);
+  equal time ~320 s, 3780 steps: 3.9433 vs AR 3.9645 (seed 1338), 3.9460 vs 3.9596 (seed 1339): -0.021 / -0.014.
+  Decode reads (seed 1339): exact greedy 15,898 rows per token, sampling 7,012, dense 32,768. 500M: -5.0% per step.
 """
 import argparse
 import json
@@ -72,6 +76,27 @@ def val_per_token(model, objective: str, val: torch.Tensor, batch: int, k: int) 
     return total / len(val)
 
 
+@torch.no_grad()
+def head_reads(model, val: torch.Tensor, batch: int) -> str:
+    """AdaptiveVocab at decode, on val's positions: a sampler reads tail cluster i when it samples it (prob p_i); an
+    exact greedy decoder must read it only when p_i beats the best head token's prob (no token in it can win
+    otherwise). Rows read per step against the dense head's vocabulary."""
+    model.eval()
+    v, mass, need, n = model.vocab, 0, 0, 0
+    with torch.autocast("cuda", torch.float16):
+        for i in range(0, len(val), batch):
+            x = model.norm(model.trunk(val[i : i + batch, :-1]))
+            p = torch.softmax(torch.nn.functional.linear(x, v._head_weight()).float(), -1).flatten(0, 1)
+            c0 = v.bounds[1]
+            mass, need, n = mass + p[:, c0:].sum(0), need + (p[:, c0:] > p[:, :c0].max(-1, keepdim=True).values).sum(0), n + len(p)
+    model.train()
+    sizes = torch.tensor([hi - lo for lo, hi in zip(v.bounds[1:], v.bounds[2:])], device=mass.device, dtype=torch.float)
+    base = v.bounds[1] + len(sizes)
+    greedy, sample = base + (need / n * sizes).sum().item(), base + (mass / n * sizes).sum().item()
+    return (f"tail clusters greedy {[round(x, 3) for x in (need / n).tolist()]} sampled {[round(x, 3) for x in (mass / n).tolist()]}"
+            f" | rows per step: greedy {greedy:,.0f}, sampling {sample:,.0f}, dense {v.bounds[-1]:,}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--objective", choices=["ar", "mdlm", "ncm", "clm"], required=True)
@@ -91,7 +116,8 @@ def main():
     ap.add_argument("--dec-layers", type=int, default=2, help="CLM: residual MLPs of the chunk decoder")
     ap.add_argument("--kl-warm", type=int, default=0, help="CLM: training KL weight 0 -> 1 over these steps (eval: 1)")
     ap.add_argument("--prior-mix", type=int, default=1, help="CLM: Gaussians in the prior p(z | h)")
-    ap.add_argument("--adaptive-cutoffs", default="", help="AR: AdaptiveVocab head, e.g. 2048,8192 (div 2)")
+    ap.add_argument("--adaptive-cutoffs", default="", help="AR: AdaptiveVocab head, e.g. 2048,8192")
+    ap.add_argument("--adaptive-div", type=int, default=2, help="AR: tail cluster i has dim d_model // div**i")
     ap.add_argument("--seq-len", type=int, default=256)
     ap.add_argument("--lr", type=float, default=4e-3)
     ap.add_argument("--decay-frac", type=float, default=0.4)
@@ -115,7 +141,8 @@ def main():
     else:
         cuts = [int(c) for c in args.adaptive_cutoffs.split(",")] if args.adaptive_cutoffs else None
         assert not cuts or args.objective == "ar", "--adaptive-cutoffs: AR only"
-        model = (MTPLM(**shape, ce_backend="custom_chunked", adaptive_cutoffs=cuts) if args.objective == "ar"
+        model = (MTPLM(**shape, ce_backend="custom_chunked", adaptive_cutoffs=cuts,
+                       adaptive_div=args.adaptive_div) if args.objective == "ar"
                  else MaskedDiffusionLM(**shape))
         if cuts:
             model.vocab.set_rank(token_counts(args.train_bin, 32768))
@@ -157,6 +184,8 @@ def main():
                   + (f" | val tokens per chunk {model.stats['tokens_per_chunk']:.2f}" if args.objective == "ncm" else "")
                   + ("".join(f" | {k} {v:.4f}" for k, v in model.stats.items()) if args.objective == "clm" else ""),
                   flush=True)
+    if args.adaptive_cutoffs:
+        print(f"[probe] decode reads of the two-level head: {head_reads(model, val, args.batch)}")
     best = min(log, key=lambda r: r["val"])
     print(f"[probe] {args.objective}: best val {best['val']:.4f} at step {best['step']} (epoch {best['epoch']:.1f})")
     if args.out:
