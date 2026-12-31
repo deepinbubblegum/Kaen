@@ -182,10 +182,37 @@ def test_window_limits_the_token_blocks_to_recent_tokens():
     h, g = m.hidden(x), m.hidden(y)
     torch.testing.assert_close(g[:, 12:], h[:, 12:])  # 2 blocks of window 3 reach 4 tokens back: 8 + 4 = 12
     assert not torch.allclose(g[:, 11], h[:, 11])  # 11 still sees token 7
-    with pytest.raises(AssertionError, match="window"):
+    with pytest.raises(AssertionError, match="window / pool / adaptive"):
         ncm_greedy(m, x[:1, :4], 2)
     m.z_scale.data.fill_(0.1)  # main back on: still causal
     h = m.hidden(x)
     y = x.clone()
     y[:, 9:] = (y[:, 9:] + 1) % V
     torch.testing.assert_close(m.hidden(y)[:, :9], h[:, :9])
+
+
+def test_pool_feeds_main_the_previous_chunks_mean_causally():
+    torch.manual_seed(0)
+    m = HierarchicalNCM(V, 32, 4, 2, enc_layers=1, main_layers=1, dec_layers=1, max_seq_len=64, pool=True).eval()
+    x = torch.randint(0, V, (2, T), generator=torch.Generator().manual_seed(1))
+    b = torch.zeros(2, T, dtype=torch.bool)
+    b[:, ::4] = True
+    h = m.hidden(x, boundary=b)
+    y = x.clone()
+    y[:, 9:] = (y[:, 9:] + 1) % V
+    torch.testing.assert_close(m.hidden(y, boundary=b)[:, :9], h[:, :9])  # causal
+    m.pool = False
+    assert not torch.allclose(m.hidden(x, boundary=b)[:, 4:], h[:, 4:])  # chunk 1 on takes chunk 0's mean
+    torch.testing.assert_close(m.hidden(x, boundary=b)[:, :4], h[:, :4])  # chunk 0 has no previous chunk
+
+
+def test_adaptive_head_gives_the_exact_nll():
+    torch.manual_seed(0)
+    m = HierarchicalNCM(V, 32, 4, 2, 1, 1, 1, max_seq_len=64, adaptive_cutoffs=[8, 24], adaptive_div=1).eval()
+    ids = torch.randint(0, V, (2, T + 1), generator=torch.Generator().manual_seed(3))
+    ce, _ = m(ids)
+    lp = m.vocab.log_probs(m.hidden(ids[:, :-1]))  # an exact distribution over all V tokens
+    torch.testing.assert_close(lp.exp().sum(-1), torch.ones(2, T))
+    torch.testing.assert_close(ce, -lp.gather(-1, ids[:, 1:, None]).mean())
+    with pytest.raises(AssertionError, match="adaptive"):
+        ncm_greedy(m, ids[:1, :4], 2)

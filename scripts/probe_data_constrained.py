@@ -85,7 +85,8 @@ def head_reads(model, val: torch.Tensor, batch: int) -> str:
     v, mass, need, n = model.vocab, 0, 0, 0
     with torch.autocast("cuda", torch.float16):
         for i in range(0, len(val), batch):
-            x = model.norm(model.trunk(val[i : i + batch, :-1]))
+            vb = val[i : i + batch, :-1]
+            x = model.hidden(vb) if isinstance(model, HierarchicalNCM) else model.norm(model.trunk(vb))
             p = torch.softmax(torch.nn.functional.linear(x, v._head_weight()).float(), -1).flatten(0, 1)
             c0 = v.bounds[1]
             mass, need, n = mass + p[:, c0:].sum(0), need + (p[:, c0:] > p[:, :c0].max(-1, keepdim=True).values).sum(0), n + len(p)
@@ -113,6 +114,7 @@ def main():
     ap.add_argument("--ncm-vr", action="store_true", help="NCM: value residual (as the AR shape has)")
     ap.add_argument("--plan-weight", type=float, default=0.0, help="NCM: InfoNCE of chunk states on their next tokens")
     ap.add_argument("--window", type=int, default=0, help="NCM: token blocks attend to the last N tokens only")
+    ap.add_argument("--pool", action="store_true", help="NCM: main's input adds the previous chunk's mean")
     ap.add_argument("--chunk-k", type=int, default=4, help="CLM: tokens per step (one joint chunk)")
     ap.add_argument("--dz", type=int, default=64, help="CLM: latent size per chunk")
     ap.add_argument("--no-latent", action="store_true", help="CLM: independent marginals (no z)")
@@ -136,20 +138,21 @@ def main():
     torch.manual_seed(args.seed)
     shape = dict(vocab_size=32768, d_model=384, n_layers=6, n_heads=6, n_kv_heads=2, max_seq_len=1024,
                  qk_norm=True, value_residual=True)
+    cuts = [int(c) for c in args.adaptive_cutoffs.split(",")] if args.adaptive_cutoffs else None
     if args.objective == "clm":
         model = ChunkLatentLM(args.chunk_k, args.dz, not args.no_latent, args.dec_layers, kl_warm=args.kl_warm,
                               prior_mix=args.prior_mix, **shape)
     elif args.objective == "ncm":
         model = HierarchicalNCM(32768, 384, 6, 2, args.enc, args.main, args.dec, args.chunk, max_seq_len=1024,
-                                value_residual=args.ncm_vr, plan_weight=args.plan_weight, window=args.window)
+                                value_residual=args.ncm_vr, plan_weight=args.plan_weight, window=args.window,
+                                pool=args.pool, adaptive_cutoffs=cuts, adaptive_div=args.adaptive_div)
     else:
-        cuts = [int(c) for c in args.adaptive_cutoffs.split(",")] if args.adaptive_cutoffs else None
-        assert not cuts or args.objective == "ar", "--adaptive-cutoffs: AR only"
+        assert not cuts or args.objective == "ar", "--adaptive-cutoffs: AR or NCM only"
         model = (MTPLM(**shape, ce_backend="custom_chunked", adaptive_cutoffs=cuts,
                        adaptive_div=args.adaptive_div) if args.objective == "ar"
                  else MaskedDiffusionLM(**shape))
-        if cuts:
-            model.vocab.set_rank(token_counts(args.train_bin, 32768))
+    if cuts:
+        model.vocab.set_rank(token_counts(args.train_bin, 32768))
     model = model.to(dev)
     tc = {"lr": args.lr, "min_lr": args.lr / 10, "warmup_steps": min(150, args.steps // 10), "max_steps": args.steps,
           "schedule": "wsd", "decay_frac": args.decay_frac, "weight_decay": 0.1, "betas": [0.9, 0.95],

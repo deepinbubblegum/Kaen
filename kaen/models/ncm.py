@@ -45,6 +45,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..utils.kv_cache import KVCache
+from .adaptive import AdaptiveVocab
 from .blocks import RMSNorm, TransformerBlock
 from .mtp import _part_loss
 
@@ -60,20 +61,20 @@ class HierarchicalNCM(nn.Module):
                  main_layers: int, dec_layers: int, chunk: float = 4.0, ratio_weight: float = 0.03,
                  max_seq_len: int = 1024, qk_norm: bool = True, ce_chunk: int = 2048, value_residual: bool = False,
                  cap: float = 1.25, plan_weight: float = 0.0, plan_window: int = 4, plan_dim: int = 128,
-                 window: int = 0):
+                 window: int = 0, pool: bool = False, adaptive_cutoffs: list[int] | None = None, adaptive_div: int = 2):
         super().__init__()
         # value_residual (as MTPLM's): the encoder's blocks 1.. and every decoder block mix in encoder block 0's
         # values of the same tokens; main blocks 1.. mix in main block 0's values of the same chunks
         blocks = lambda n, first: nn.ModuleList(TransformerBlock(  # noqa: E731
             d_model, n_heads, 0.0, max_seq_len, n_kv_heads, qk_norm, value_residual and (l > 0 or not first))
             for l in range(n))
-        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        self.tok_emb = None if adaptive_cutoffs else nn.Embedding(vocab_size, d_model)
         # under "layers.": make_optimizer puts their matrices on Muon, as MTPLM's blocks
         self.layers = nn.ModuleDict({"enc": blocks(enc_layers, True), "main": blocks(main_layers, True),
                                      "dec": blocks(dec_layers, enc_layers == 0)})
         self.norm = RMSNorm(d_model)
         self.z_scale = nn.Parameter(torch.full((d_model,), 0.1))
-        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        self.lm_head = None if adaptive_cutoffs else nn.Linear(d_model, vocab_size, bias=False)
         # plan_weight > 0: training adds plan_weight * InfoNCE between each chunk's main output and the mean embedding
         # of the plan_window tokens after the chunk's start, against every other chunk of the batch (plan_targets)
         self.plan = nn.ModuleDict({"q": nn.Linear(d_model, plan_dim, bias=False),
@@ -81,10 +82,14 @@ class HierarchicalNCM(nn.Module):
         for m in self.modules():
             if isinstance(m, (nn.Linear, nn.Embedding)):
                 nn.init.normal_(m.weight, std=0.02)
-        self.lm_head.weight = self.tok_emb.weight
+        if adaptive_cutoffs:  # a two-level output (kaen/models/adaptive.py), made after the init above keeps its own
+            self.vocab = AdaptiveVocab(vocab_size, d_model, adaptive_cutoffs, adaptive_div)
+        else:
+            self.vocab, self.lm_head.weight = None, self.tok_emb.weight
         self.chunk, self.cap, self.ratio_weight, self.ce_chunk = chunk, cap, ratio_weight, ce_chunk
         self.plan_weight, self.plan_window = plan_weight, plan_window
         self.window = window  # > 0: encoder and decoder blocks attend to the last `window` tokens only; main sees all
+        self.pool = pool  # main's input for chunk k also gets the mean encoder output over chunk k - 1 (causal)
         self.last, self.stats = {}, {}
 
     @staticmethod
@@ -104,7 +109,7 @@ class HierarchicalNCM(nn.Module):
         tok = {"is_causal": True, "position_ids": pos}
         if self.window:
             tok["attn_mask"] = (pos[:, None] >= pos) & (pos[:, None] - pos < self.window)
-        xh, v1 = self._run(self.layers["enc"], self.tok_emb(x), **tok)
+        xh, v1 = self._run(self.layers["enc"], self.embed(x), **tok)
         d = xh.shape[-1]
         xn = F.rms_norm(xh, (d,), eps=1e-6)  # unit RMS, in xh's dtype
         cos = (xn[:, 1:] * xn[:, :-1]).sum(-1, dtype=torch.float32) / d
@@ -116,6 +121,12 @@ class HierarchicalNCM(nn.Module):
         b, cid = b & (cid < K), cid.clamp_max(K - 1)  # each position's chunk; boundaries past the K-th dropped
         put = torch.where(b, cid + torch.arange(B, device=x.device)[:, None] * K, B * K).flatten()  # B * K: a spare
         z = xh.new_zeros(B * K + 1, d).index_copy(0, put, xh.flatten(0, 1))[:-1].view(B, K, d)
+        if self.pool:  # per-chunk sums over its positions, then chunk k takes chunk k - 1's mean
+            seg = (cid + torch.arange(B, device=x.device)[:, None] * K).flatten()
+            tot = xh.new_zeros(B * K, d, dtype=torch.float32).index_add_(0, seg, xh.flatten(0, 1).float())
+            cnt = torch.zeros(B * K, device=x.device).index_add_(0, seg, torch.ones_like(seg, dtype=torch.float32))
+            mean = (tot / cnt.clamp_min(1)[:, None]).view(B, K, d)
+            z = z + F.pad(mean[:, :-1], (0, 0, 1, 0)).to(z.dtype)
         starts = torch.full((B * K + 1,), -1, device=x.device).index_copy(0, put, pos.repeat(B))[:-1].view(B, K)
         z = self._run(self.layers["main"], z, is_causal=True, position_ids=torch.arange(K, device=x.device))[0]
         zn = F.rms_norm(z, (d,), eps=1e-6)
@@ -127,7 +138,7 @@ class HierarchicalNCM(nn.Module):
         return self.norm(h), p, b, zn, starts
 
     @staticmethod
-    def plan_targets(emb: nn.Embedding, ids: torch.Tensor, starts: torch.Tensor, W: int) -> torch.Tensor:
+    def plan_targets(emb, ids: torch.Tensor, starts: torch.Tensor, W: int) -> torch.Tensor:
         """ids [B, T + 1], starts [B, K] -> [B, K, d]: the mean embedding of ids[s + 1 .. s + W] (those that exist)
         for each chunk start s; 0 for an empty slot (s = -1)."""
         T = ids.shape[1] - 1
@@ -135,6 +146,9 @@ class HierarchicalNCM(nn.Module):
         ok = (starts[..., None] >= 0) & (idx <= T)
         e = emb(ids.gather(1, idx.clamp(0, T).flatten(1)).view(idx.shape)) * ok[..., None]
         return e.sum(2) / ok.sum(2, keepdim=True).clamp_min(1)
+
+    def embed(self, ids: torch.Tensor) -> torch.Tensor:
+        return self.vocab.embed(ids) if self.vocab is not None else self.tok_emb(ids)
 
     def hidden(self, x: torch.Tensor, boundary: torch.Tensor | None = None) -> torch.Tensor:
         return self._trunk(x, boundary)[0]
@@ -144,7 +158,10 @@ class HierarchicalNCM(nn.Module):
         As MTPLM: self.last = {"main": (CE, accuracy)} (the trainer's evaluate); self.stats = {"tokens_per_chunk"}."""
         target = ids[:, 1:].flatten()
         h, p, b, zn, starts = self._trunk(ids[:, :-1], boundary)
-        loss, hits = _part_loss(h.flatten(0, 1), self.lm_head.weight, target, self.ce_chunk)
+        if self.vocab is not None:
+            loss, hits = self.vocab.loss(h.flatten(0, 1), target, self.ce_chunk, _part_loss)
+        else:
+            loss, hits = _part_loss(h.flatten(0, 1), self.lm_head.weight, target, self.ce_chunk)
         ce, ratio = loss / len(target), ratio_loss(b.float().mean(), p.mean(), self.chunk)
         acc = hits.float().mean()
         self.last, self.stats = {"main": (ce.detach(), acc.detach())}, {"tokens_per_chunk": b.numel() / b.sum()}
@@ -153,7 +170,7 @@ class HierarchicalNCM(nn.Module):
         loss = ce + self.ratio_weight * ratio
         if self.plan is not None:  # InfoNCE: log N - nce is a lower bound on I(chunk state; its next tokens)
             ok = starts >= 0
-            tgt = self.plan_targets(self.tok_emb, ids, starts, self.plan_window).detach()
+            tgt = self.plan_targets(self.embed, ids, starts, self.plan_window).detach()
             q = F.normalize(self.plan["q"](zn[ok]).float(), dim=-1)
             k = F.normalize(self.plan["t"](tgt[ok].to(zn.dtype)).float(), dim=-1)
             nce = F.cross_entropy(q @ k.T / 0.1, torch.arange(len(q), device=q.device))
@@ -181,7 +198,7 @@ def ncm_greedy(model: HierarchicalNCM, prompt: torch.Tensor, max_new: int) -> tu
     """prompt [1, P] -> ([1, max_new] greedy tokens, stats). Per new token: the encoder and decoder blocks on it,
     the main blocks only when it starts a chunk. The outputs equal model.hidden's argmax over the final sequence
     (prompt + output[:-1], its K from that length)."""
-    assert not model.window, "ncm_greedy: no window support (its caches keep every token)"
+    assert not model.window and not model.pool and model.vocab is None, "ncm_greedy: no window / pool / adaptive"
     P = prompt.shape[1]
     L = P + max_new - 1
     K = min(L, math.ceil(L * model.cap / model.chunk / 8) * 8)

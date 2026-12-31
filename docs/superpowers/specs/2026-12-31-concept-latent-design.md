@@ -268,6 +268,28 @@ KV would be bounded by W. The model option is window.
 - The long-range information the tokens need is specific, such as an identifier to copy. A concept compressed ~9:1
   from chunk-start vectors does not hold it.
 
+**3. Feed main a summary, not one token.** Main's input for chunk k also gets the mean encoder output over chunk
+k - 1, which is causal. The model option is pool.
+
+| main blocks | W = 64 | full attention |
+|---|---|---|
+| 1 | 4.3061 (no pool: 4.3049) | 4.2045 (no pool: 4.2019) |
+| 2 | 4.2903 (no pool: 4.2984) | |
+
+**4. NCM with the two-level head** (adaptive_cutoffs [2048, 8192], div 1). At equal time, ~320 s:
+
+| | seed 1338 | seed 1339 |
+|---|---|---|
+| AR, dense head | 3.9645 (3000 steps) | 3.9596 |
+| AR, two-level head | 3.9433 (3780 steps) | 3.9460 |
+| NCM v2, two-level head | 3.9612 (3930 steps) | 3.9662 |
+
+- At 1500 steps NCM v2 with the two-level head scores 4.2292, at 81 ms per step.
+- Its decode reads are those of AR's two-level head: 15,867 rows per token for exact greedy, 6,981 for sampling.
+- It ties the dense-head AR (-0.003 / +0.007).
+- It still trails AR with the same head by 0.018-0.020, NCM's old gap. The head lifts both models alike; the concept
+  path adds nothing.
+
 Conclusion for NCM over BPE tokens at 22M:
 
 - The concept path carries no usable information. NCM v2 is in effect a 5-block AR model, and its gap to the
