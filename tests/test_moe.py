@@ -64,13 +64,54 @@ def test_default_hidden_keeps_the_dense_flops_per_token():
 
 def test_every_expert_gets_a_gradient_even_with_no_tokens():
     """A bias that sends every token to experts 0 and 1: experts 2 and 3 run on 0 rows, so their weights get a zero
-    gradient rather than none (DDP needs a gradient for every parameter); the router learns through the weights."""
+    gradient rather than none (every rank all-reduces every expert's grad); the router learns through the weights."""
     m = moe(bias=[10.0, 10.0, 0.0, 0.0])
     m(torch.randn(3, 4, 16)).square().sum().backward()
     assert all(p.grad is not None for p in m.parameters())
     stacked = (m.w_gate, m.w_up, m.w_down)
     assert all(p.grad[2:].abs().sum() == 0 and p.grad[e].abs().sum() > 0 for p in stacked for e in (0, 1))
     assert m.router.weight.grad.abs().sum() > 0
+
+
+def test_gradients_match_the_per_token_reference():
+    """The experts' own backward (weights cast again there, not kept from forward) against autograd through the
+    per-token reference, in fp64: the input, the router and each stacked weight."""
+    m = moe(bias=[0.0, 0.3, -0.2, 0.1]).double()
+    x = torch.randn(2, 5, 16, dtype=torch.float64, requires_grad=True)
+    c = torch.randn(2, 5, 16, dtype=torch.float64)
+    (m(x) * c).sum().backward()
+    got = [x.grad] + [p.grad for p in m.parameters()]
+    x.grad = None
+    m.zero_grad(set_to_none=True)
+    ref = 0
+    for i in range(2):
+        for j in range(5):
+            s = torch.sigmoid(m.router(x[i, j]))
+            top = (s + m.bias).topk(2).indices
+            ref = ref + sum(s[e] / s[top].sum() * expert(m, e, x[i, j]) @ c[i, j] for e in top)
+    ref.backward()
+    for g, r in zip(got, [x.grad] + [p.grad for p in m.parameters()]):
+        torch.testing.assert_close(g, r)
+
+
+def test_experts_keep_no_16bit_copy_of_their_weights_for_backward():
+    """Under autocast the experts multiply 16-bit copies of their weights. Backward makes them again, so forward
+    keeps none of them: at 1B params the copies held ~1.9 GB of a T4's 15 GB from forward to backward."""
+    m = moe(dim=32, E=8)
+    x = torch.randn(2, 3, 32, requires_grad=True)
+    saved = {}
+
+    def pack(t):
+        if t.dtype == torch.bfloat16:
+            saved[t.untyped_storage().data_ptr()] = t.untyped_storage().nbytes()
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t), torch.autocast("cpu", torch.bfloat16):
+        y = m(x)
+    weights = 2 * sum(p.numel() for p in (m.w_gate, m.w_up, m.w_down))
+    assert sum(saved.values()) < weights / 4, (sum(saved.values()), weights)
+    y.float().sum().backward()
+    assert all(p.grad is not None and p.grad.dtype == torch.float32 for p in m.parameters())
 
 
 def test_update_bias_moves_toward_the_less_loaded_experts():
@@ -168,6 +209,36 @@ def test_moe500m_config_is_497m_at_100m_per_token():
     assert tc["amp_dtype"] == "auto"
 
 
+def test_moe1b_config_is_1b_at_the_500m_per_token():
+    """configs/kaen_moe1b_t4x2.yaml: the user's 1B (2026-12-31). The 500M's trunk with 34 experts per block in place
+    of 16: 1.007B params, and a token costs what it costs in the 500M. 8 rows per forward and bf16 Muon momentum
+    keep it inside a T4's 15 GB."""
+    from train_ar_baseline import build_model, load_config
+    cfg = load_config(os.path.join(sb.ROOT, "configs", "kaen_moe1b_t4x2.yaml"), [])
+    with torch.device("meta"):
+        m = build_model(cfg["model"])
+    total, used = sb.compute_params(m, m.lm_head.weight)
+    assert (round(total / 1e6, 1), round(used / 1e6, 1)) == (1007.0, 101.0)
+    m500 = load_config(os.path.join(sb.ROOT, "configs", "kaen_moe500m_t4x2.yaml"), [])["model"]
+    assert {**cfg["model"], "moe_experts": 16} == m500
+    tc = cfg["train"]
+    assert tc["batch_size"] == 8 and tc["batch_size"] * tc["grad_accum"] * tc["seq_len"] == 65536
+    assert tc["muon_momentum_dtype"] == "bf16" and tc["optimizer"] == "muon"
+
+
+@pytest.mark.slow  # trains in subprocesses (~30 s): pytest -m slow, or the Kaggle CPU notebook
+def test_two_ranks_balance_the_experts_on_the_global_load(tmp_path):
+    """2 ranks x 2 rows = 1 process x 4 rows with MoE too: the ranks add up their expert loads before update_bias,
+    so every rank keeps the one process's bias and routing (DDP broadcast rank 0's buffers: half the rows)."""
+    moe_ = ["model.moe_experts=4", "model.mtp_depth=0", "train.max_steps=6"]
+    ck1, rec1, _ = _train(tmp_path, "one", 1, 4, *moe_)
+    ck2, rec2, _ = _train(tmp_path, "two", 2, 2, *moe_)
+    for l in range(2):
+        torch.testing.assert_close(ck2["model"][f"layers.{l}.mlp.bias"], ck1["model"][f"layers.{l}.mlp.bias"])
+    assert [r["train/loss"] for r in rec2 if "train/loss" in r] == pytest.approx(
+        [r["train/loss"] for r in rec1 if "train/loss" in r], rel=1e-4)
+
+
 def test_round32_lanes_share_their_token_blocks():
     """Round 32's two lanes on the 500M config: AR with 11 blocks, block 0 dense (moe_dense_first 1), vs NCM with a
     dense encoder block, 2 dense main blocks over chunks and 10 MoE decoder blocks. Same token blocks; NCM adds the
@@ -205,7 +276,7 @@ def test_fp16_autocast_output_is_fp32_and_close():
 
 @pytest.mark.slow  # trains in subprocesses (~30 s): pytest -m slow, or the Kaggle CPU notebook
 def test_trainer_moe_on_two_ranks(tmp_path):
-    """--set model.moe_experts=4 under DDP (2 CPU ranks): the run ends (no rank waits on an unused expert), logs
+    """--set model.moe_experts=4 on 2 CPU ranks: the run ends (no rank waits on an unused expert), logs
     the per-token params and the bias spread, and the checkpoint's bias has moved off zero."""
     ck, _, log = _train(tmp_path, "moe", 2, 2, "model.moe_experts=4", "model.mtp_depth=0")
     assert "per token (MoE: 4 experts, top 2)" in log and "[moe] routing bias max - min per block: 0 " in log, log

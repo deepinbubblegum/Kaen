@@ -67,6 +67,55 @@ class SwiGLU(nn.Module):
         return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
 
 
+def _expert_weights(w_gate: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor, dt: torch.dtype):
+    """The experts' weights in the compute dtype: gate | up as one [E, 2h, d] (one matmul per expert), down."""
+    return torch.cat([w_gate.to(dt), w_up.to(dt)], 1), w_down.to(dt)
+
+
+class _Experts(torch.autograd.Function):
+    """SwiGLU experts over rows grouped by expert (counts[e] rows each, in expert order), in x's dtype. The 16-bit
+    weights are made in forward and again in backward, never kept in between: autograd through .to() kept them from
+    forward to backward, ~1.9 GB at 1B params. Kept: the rows, gate | up, silu(gate) and the hidden. Every expert's
+    weights get a gradient, zero with no rows. Weight grads are computed in x's dtype and cast once, as through .to()."""
+
+    @staticmethod
+    def forward(ctx, x, w_gate, w_up, w_down, counts):
+        gu, wd = _expert_weights(w_gate, w_up, w_down, x.dtype)
+        h, n_rows = w_gate.shape[1], x.shape[0]
+        ab, s, hid, y = x.new_empty(n_rows, 2 * h), x.new_empty(n_rows, h), x.new_empty(n_rows, h), x.new_empty(x.shape)
+        off = 0
+        for e, n in enumerate(counts):
+            r = slice(off, off + n)
+            off += n
+            torch.mm(x[r], gu[e].T, out=ab[r])
+            torch.ops.aten.silu.out(ab[r, :h], out=s[r])
+            torch.mul(s[r], ab[r, h:], out=hid[r])
+            torch.mm(hid[r], wd[e].T, out=y[r])
+        ctx.save_for_backward(x, ab, s, hid, w_gate, w_up, w_down)
+        ctx.counts = counts
+        return y
+
+    @staticmethod
+    def backward(ctx, gy):
+        x, ab, s, hid, w_gate, w_up, w_down = ctx.saved_tensors
+        gu, wd = _expert_weights(w_gate, w_up, w_down, x.dtype)
+        h, gy = w_gate.shape[1], gy.contiguous()
+        gx, gab = torch.empty_like(x), torch.empty_like(ab)
+        ggu, gwd = gu.new_zeros(gu.shape), wd.new_zeros(wd.shape)
+        off = 0
+        for e, n in enumerate(ctx.counts):
+            r = slice(off, off + n)
+            off += n
+            torch.mm(gy[r].T, hid[r], out=gwd[e])
+            ghid = gy[r] @ wd[e]
+            torch.mul(ghid, s[r], out=gab[r, h:])
+            torch.ops.aten.silu_backward.grad_input(ghid * ab[r, h:], ab[r, :h], grad_input=gab[r, :h])
+            torch.mm(gab[r], gu[e], out=gx[r])
+            torch.mm(gab[r].T, x[r], out=ggu[e])
+        ggu = ggu.to(w_gate.dtype)
+        return gx, ggu[:, :h], ggu[:, h:], gwd.to(w_down.dtype), None
+
+
 class MoE(nn.Module):
     """Mixture of SwiGLU experts in place of the dense SwiGLU. Each token goes to its top_k experts (DeepSeek-V3
     routing: sigmoid affinities; the chosen ones, renormalized, weight the experts' outputs). Load balance without an
@@ -103,16 +152,12 @@ class MoE(nn.Module):
         if self.training:
             self.load += counts
         order = e.argsort(stable=True)  # pairs grouped by expert
-        # Rows and weights cast to autocast's dtype once, and gate | up as one matmul per expert: no per-expert casts,
-        # and x's grad from gate and up sums inside that matmul (fp32 accumulate). -2.2 ms of 25 per layer's fwd+bwd
+        # Rows and weights cast to autocast's dtype once per layer (_Experts), gate | up as one matmul per expert: no
+        # per-expert casts, and x's grad from gate and up sums inside that matmul. -2.2 ms of 25 per layer's fwd+bwd
         # at 64 x 256 tokens (MoE ~150M); the parameters stay w_gate / w_up (Muon: separate matrices)
         dt = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else flat.dtype
-        xs = flat[order // k].to(dt).split(counts.tolist())  # the one host sync; an expert with 0 rows still runs (DDP)
-        h = self.w_gate.shape[1]
-        # unbind: one stack of the experts' grads in backward (indexing w[i] would add a full-size zero tensor each)
-        gu = torch.cat([self.w_gate.to(dt), self.w_up.to(dt)], 1).unbind(0)
-        ys = torch.cat([F.linear(F.silu(a) * b, d) for xi, g, d in zip(xs, gu, self.w_down.to(dt).unbind(0))
-                        for a, b in [F.linear(xi, g).split(h, -1)]])
+        ys = _Experts.apply(flat[order // k].to(dt), self.w_gate, self.w_up, self.w_down,
+                            counts.tolist())  # the one host sync
         y = ys.new_empty(ys.shape).index_copy(0, order, ys)  # back to (token, slot) order
         return (y * w[:, None]).view(-1, k, flat.shape[-1]).sum(1).view(x.shape)
 

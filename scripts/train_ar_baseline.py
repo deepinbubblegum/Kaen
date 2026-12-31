@@ -21,7 +21,6 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import yaml
-from torch.nn.parallel import DistributedDataParallel as DDP
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from kaen.models.blocks import MoE  # noqa: E402
@@ -156,7 +155,10 @@ def make_optimizer(model: torch.nn.Module, tc: dict) -> list[torch.optim.Optimiz
         steps3 = int(tc.get("muon_expert_ns_steps", 5))  # blocks.MoE's stacked 3D experts: a group of their own
         mgroups = [{**g, "params": ps, **({"ns_steps": steps3} if d == 3 else {})} for g in groups(True)
                    for d in (2, 3) if (ps := [p for p in g["params"] if p.dim() == d])]
-        opts.append(Muon(mgroups, lr=float(tc.get("muon_lr") or tc["lr"]), ns_dtype=ns))
+        mom = tc.get("muon_momentum_dtype") or None
+        assert mom in (None, "bf16"), f"train.muon_momentum_dtype must be bf16 or null, got {mom!r}"
+        opts.append(Muon(mgroups, lr=float(tc.get("muon_lr") or tc["lr"]), ns_dtype=ns,
+                         momentum_dtype=mom and torch.bfloat16))
     return opts
 
 
@@ -248,6 +250,24 @@ def ddp_setup() -> tuple[int, int, int]:
         torch.cuda.set_device(local % torch.cuda.device_count())  # %: ranks may share a GPU (gloo tests)
     dist.init_process_group(os.environ.get("KAEN_DDP_BACKEND") or ("nccl" if torch.cuda.device_count() else "gloo"))
     return rank, world, local
+
+
+@torch.no_grad()
+def all_reduce_grads(model: nn.Module, world: int, device) -> None:
+    """The global batch's mean gradient, in place, once a step. DDP's buckets were a second copy of every grad (4 GB
+    at 1B params). A param with a grad on some ranks only (an adaptive cluster with no target here) gets zeros here;
+    one with no grad on any rank keeps none (optimizers skip it)."""
+    ps = [p for p in model.parameters() if p.requires_grad]
+    has = torch.tensor([float(p.grad is not None) for p in ps], device=device)
+    dist.all_reduce(has)  # how many ranks have each grad
+    grads = []
+    for p, n in zip(ps, has.tolist()):
+        if n:
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+            dist.all_reduce(p.grad)
+            grads.append(p.grad)
+    torch._foreach_div_(grads, world)
 
 
 @torch.no_grad()
@@ -381,7 +401,8 @@ def main():
     os.makedirs(tc["out_dir"], exist_ok=True)
     step0, train_time = 0, 0.0  # train_time: training wall-clock so far, eval / saving excluded
     if args.resume and os.path.exists(ckpt_path):  # every rank reads it: each one steps its own optimizer copy
-        ck = torch.load(ckpt_path, map_location=device, weights_only=False)
+        # on the CPU: loaded onto the GPU, its copy of the weights stayed there beside the model's (4 GB at 1B params)
+        ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         if "optimizer" not in ck or ck["config"]["model"] != mc:  # else: 0 steps or old weights under new settings
             raise SystemExit(f"[resume] {ckpt_path} is weights-only or has another model config: use a new train.out_dir")
         if ("muon" in ck) != (len(opts) > 1):
@@ -391,15 +412,13 @@ def main():
         if "scaler" in ck:
             scaler.load_state_dict(ck["scaler"])
         step0, train_time = ck["step"], ck.get("train_time", 0.0)
+        del ck
         print(f"[resume] {ckpt_path} at step {step0}")
 
-    ddp = None  # training forward: the model, its DDP wrapper, or torch.compile of either
-    if world > 1:
-        unused = bool(mtp_start)  # AR-only phase: MTP params get no gradient, which DDP must be told about
-        if unused:
-            print("[ddp] mtp_start_frac > 0: find_unused_parameters=True (MTP params idle in the AR-only phase)")
-        ddp = DDP(model, device_ids=[device.index] if device.type == "cuda" else None, find_unused_parameters=unused)
-    fwd = ddp or model  # evaluate() always runs the bare eager model (no extra compiled graphs, no DDP hooks)
+    if world > 1:  # every rank starts from rank 0's weights and buffers
+        for t in model.state_dict().values():
+            dist.broadcast(t, 0)
+    fwd = model  # training forward: the model or torch.compile of it; evaluate() runs the bare eager model
     if tc.get("compile"):
         fwd = torch.compile(fwd, mode=tc.get("compile_mode", "default"))
     accum = tc.get("grad_accum", 1)  # per rank: batch_size rows per forward, accum forwards per optimizer step
@@ -442,13 +461,16 @@ def main():
         for i in range(accum):
             if tc.get("compile"):
                 torch.compiler.cudagraph_mark_step_begin()  # reduce-overhead: a new step may reuse graph outputs
-            with ddp.no_sync() if ddp is not None and i < accum - 1 else nullcontext():  # all-reduce once a step
-                with amp():
-                    l, a = fwd(train_data.batch(tc["batch_size"]))
-                scaler.scale(l / accum).backward()
+            with amp():
+                l, a = fwd(train_data.batch(tc["batch_size"]))
+            scaler.scale(l / accum).backward()
             loss, acc = loss + l.detach() / accum, acc + a.detach() / accum
+        if world > 1:
+            all_reduce_grads(model, world, device)
         gnorm, skip = optimizer_step(model, opts, scheds, scaler, tc["grad_clip"])
-        for m in moes:  # rank 0's bias reaches every rank: DDP broadcasts buffers at each forward
+        for m in moes:  # the global batch's loads: every rank moves its bias the same way
+            if world > 1:
+                dist.all_reduce(m.load)
             m.update_bias()
         skipped += skip
         if args.stop_at and step < N and step % tc["log_every"] == 0:  # the log line syncs here anyway

@@ -155,6 +155,28 @@ def test_lean_step_matches_the_stacked_reference(monkeypatch, cap, nesterov):
     assert all(torch.allclose(x, y, atol=1e-6, rtol=0) for x, y in zip(a, b))
 
 
+def test_bf16_momentum_moves_like_fp32_and_stays_bf16_through_a_checkpoint():
+    """momentum_dtype bf16 (train.muon_momentum_dtype): the buffers take half the bytes (2 GB less at 1B params) and
+    the steps stay close to fp32 momentum's. A checkpoint's bf16 buffers load back as bf16, not as the params' fp32."""
+    fp32 = moves(lambda ws: Muon(ws, lr=0.02))
+    bf16 = moves(lambda ws: Muon(ws, lr=0.02, momentum_dtype=torch.bfloat16))
+    assert rel(bf16, fp32) < 5e-3, rel(bf16, fp32)  # 1.3e-3 measured
+    g = torch.Generator().manual_seed(1)
+    ws = [torch.nn.Parameter(torch.randn(s, generator=g)) for s in [(8, 6), (3, 8, 6)]]
+    a = Muon(ws, lr=0.02, momentum_dtype=torch.bfloat16)
+    for w in ws:
+        w.grad = torch.randn(w.shape, generator=g)
+    a.step()
+    b = Muon(ws, lr=0.02, momentum_dtype=torch.bfloat16)
+    b.load_state_dict(a.state_dict())
+    for o in (a, b):
+        assert [o.state[w]["momentum_buffer"].dtype for w in ws] == [torch.bfloat16] * 2
+    assert all(torch.equal(a.state[w]["momentum_buffer"], b.state[w]["momentum_buffer"]) for w in ws)
+    tc = {**TC, "muon_ns_dtype": "fp32"}
+    assert make_optimizer(tiny(depth=0), {**tc, "muon_momentum_dtype": "bf16"})[1].momentum_dtype == torch.bfloat16
+    assert make_optimizer(tiny(depth=0), tc)[1].momentum_dtype is None  # the params' dtype
+
+
 @needs_cuda
 def test_step_peak_memory_is_not_a_copy_of_the_grads(monkeypatch):
     """At 497M the old step's fp32 copy of every grad (+ one stack per shape) took it from 6 to 10.5 GB."""

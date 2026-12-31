@@ -10,6 +10,8 @@ lr and weight decay carry over), with two changes:
 - Newton-Schulz batched over the matrices of one shape: one chain of baddbmm per shape, not per matrix. torch's
   Muon has no foreach path, and at 22M params the 80 small matrices make the step launch-bound.
 - A 3D weight [n, rows, cols] (blocks.MoE's stacked experts) is n matrices, each orthogonalized and scaled on its own.
+- momentum_dtype bf16 keeps the momentum buffers in half the bytes (2 GB less at 1B params); each step's momentum
+  and Nesterov update are still computed in fp32, one tensor at a time.
 """
 from __future__ import annotations
 
@@ -46,12 +48,20 @@ class Muon(torch.optim.Optimizer):
     step() overwrites each p.grad with its Nesterov update: no fp32 copy of every grad (2 GB at 497M params)."""
 
     def __init__(self, params, lr: float = 1e-3, weight_decay: float = 0.1, momentum: float = 0.95,
-                 nesterov: bool = True, ns_steps: int = 5, ns_dtype: torch.dtype | None = None):
+                 nesterov: bool = True, ns_steps: int = 5, ns_dtype: torch.dtype | None = None,
+                 momentum_dtype: torch.dtype | None = None):
         super().__init__(params, {"lr": lr, "weight_decay": weight_decay, "momentum": momentum,
                                   "nesterov": nesterov, "ns_steps": ns_steps})
         ps = [p for g in self.param_groups for p in g["params"]]
         assert all(p.ndim in (2, 3) for p in ps), "Muon takes 2D (or stacked 3D) weights (embeddings and norms: AdamW)"
         self.ns_dtype = ns_dtype or ns_dtype_for(ps[0].device)
+        self.momentum_dtype = momentum_dtype  # None: the params' dtype
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        super().load_state_dict(state_dict)  # casts every buffer to its param's dtype: back to momentum_dtype
+        if self.momentum_dtype is not None:
+            for st in self.state.values():
+                st["momentum_buffer"] = st["momentum_buffer"].to(self.momentum_dtype)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -61,11 +71,22 @@ class Muon(torch.optim.Optimizer):
             if not ps:
                 continue
             lr, m, grads = group["lr"], group["momentum"], [p.grad for p in ps]
-            bufs = [self.state[p].setdefault("momentum_buffer", torch.zeros_like(p)) for p in ps]
-            torch._foreach_lerp_(bufs, grads, 1 - m)
-            if group["nesterov"]:
-                torch._foreach_lerp_(grads, bufs, m)  # in place: the trainer drops the grads after the step
-            ups = grads if group["nesterov"] else bufs
+            bufs = [self.state[p].setdefault("momentum_buffer", torch.zeros_like(p, dtype=self.momentum_dtype))
+                    for p in ps]
+            same = bufs[0].dtype == grads[0].dtype
+            if same:
+                torch._foreach_lerp_(bufs, grads, 1 - m)
+                if group["nesterov"]:
+                    torch._foreach_lerp_(grads, bufs, m)  # in place: the trainer drops the grads after the step
+            else:  # 16-bit buffers: the grads' fp32 math, one tensor's copy at a time, the update written into the grad
+                for b, g in zip(bufs, grads):
+                    f = b.to(g.dtype).lerp_(g, 1 - m)
+                    b.copy_(f)
+                    if group["nesterov"]:
+                        g.lerp_(f, m)
+                    else:
+                        g.copy_(f)
+            ups = bufs if same and not group["nesterov"] else grads
             torch._foreach_mul_(ps, 1 - lr * group["weight_decay"])
             by_shape: dict = {}
             for p, u in zip(ps, ups):
