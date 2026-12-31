@@ -37,6 +37,7 @@ class NCMStaticDecoder(StaticDecoder):
 
     def __init__(self, model: HierarchicalNCM, max_new: int, *, dtype: torch.dtype | None = None,
                  cuda_graph: bool | None = None, max_len: int | None = None):
+        assert not model.window, "NCMStaticDecoder: no window support (its caches keep every token)"
         self.m, self.N = model, max_new
         dev = self.dev = model.lm_head.weight.device
         self.graph = dev.type == "cuda" if cuda_graph is None else cuda_graph

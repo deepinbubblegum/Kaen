@@ -3,7 +3,7 @@
 Status: probes done on 2026-12-31. The user's /goal: "a new formula that fixes NCM's limits", and "maybe it was wrong
 from the start: I mean the mathematics".
 
-Outcome in one paragraph:
+Outcome in brief:
 
 - Concepts in time fail at the token level. That covers a latent per chunk (NCM-Z, below) and compute by difficulty
   (early exit), and a bound explains why.
@@ -231,6 +231,51 @@ There are two ways out:
 - Do not commit, and keep a token-level pass. That is NCM v2: +0.01-0.02, but no saving.
 - Commit only what is verified, i.e. speculative decoding. Its loss is AR's exactly. Kaen measured this at length
   with MTP heads on frozen trunks: 1.58x on v2-B, but on v1 the tokens per forward sit at break-even (rounds 13-21).
+
+## Fixes inside NCM itself
+
+Two formulas aimed at NCM's own limits. Both were tested with NCM v2's shape (enc 1 + dec 4, chunk 4, value
+residual), 1500 steps, seed 1338, 100,000 rows. AR (6 blocks) scores 4.1838 here.
+
+**1. Give the concepts an information term.** Training adds
+
+    plan_weight * InfoNCE(main's chunk state, mean embedding of the 4 tokens after the chunk start)
+
+against every other chunk in the batch. log N - L_NCE is a lower bound on I(concept; its next tokens). The model
+option is plan_weight.
+
+| run | val | concept MI bound |
+|---|---|---|
+| NCM v2 | 4.2019 | |
+| + plan 0.1 | 4.2049 | >= 2.44 nats per chunk |
+| + plan 0.3 | 4.2267 | >= 2.26 nats per chunk |
+
+The concepts now carry information, but the decoder does not use it.
+
+**2. Window the token blocks, and let the concepts carry the long range.** Encoder and decoder blocks attend to the
+last W tokens only, while main still sees every chunk. If concepts carried long-range context, the token blocks'
+KV would be bounded by W. The model option is window.
+
+| main blocks | W = 64 | W = 32 | full attention |
+|---|---|---|---|
+| 0 | 4.3023 | 4.4439 | 4.2037 |
+| 1 | 4.3049 | 4.4418 | 4.2019 |
+| 2 | 4.2984 | | |
+| 4 | 4.3115 | | |
+
+- Cutting the token blocks to 64 tokens costs 0.10. The long range matters.
+- The main path wins none of it back, at any depth, and is worth +0.002 with full attention.
+- The long-range information the tokens need is specific, such as an identifier to copy. A concept compressed ~9:1
+  from chunk-start vectors does not hold it.
+
+Conclusion for NCM over BPE tokens at 22M:
+
+- The concept path carries no usable information. NCM v2 is in effect a 5-block AR model, and its gap to the
+  6-block AR (+0.018) is that missing block.
+- Neither forcing information into the concepts nor taking context away from the token blocks makes the decoder use
+  them.
+- Decode at this size is bound by kernel latency: graph AR v1 takes 0.72 ms per token, of which the head is 77 us.
+  No formula moves that ceiling much.
 
 ## Probe 2 (not run): the trunk over chunks
 

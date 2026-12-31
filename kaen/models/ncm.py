@@ -59,7 +59,8 @@ class HierarchicalNCM(nn.Module):
     def __init__(self, vocab_size: int, d_model: int, n_heads: int, n_kv_heads: int, enc_layers: int,
                  main_layers: int, dec_layers: int, chunk: float = 4.0, ratio_weight: float = 0.03,
                  max_seq_len: int = 1024, qk_norm: bool = True, ce_chunk: int = 2048, value_residual: bool = False,
-                 cap: float = 1.25):
+                 cap: float = 1.25, plan_weight: float = 0.0, plan_window: int = 4, plan_dim: int = 128,
+                 window: int = 0):
         super().__init__()
         # value_residual (as MTPLM's): the encoder's blocks 1.. and every decoder block mix in encoder block 0's
         # values of the same tokens; main blocks 1.. mix in main block 0's values of the same chunks
@@ -73,11 +74,17 @@ class HierarchicalNCM(nn.Module):
         self.norm = RMSNorm(d_model)
         self.z_scale = nn.Parameter(torch.full((d_model,), 0.1))
         self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        # plan_weight > 0: training adds plan_weight * InfoNCE between each chunk's main output and the mean embedding
+        # of the plan_window tokens after the chunk's start, against every other chunk of the batch (plan_targets)
+        self.plan = nn.ModuleDict({"q": nn.Linear(d_model, plan_dim, bias=False),
+                                   "t": nn.Linear(d_model, plan_dim, bias=False)}) if plan_weight else None
         for m in self.modules():
             if isinstance(m, (nn.Linear, nn.Embedding)):
                 nn.init.normal_(m.weight, std=0.02)
         self.lm_head.weight = self.tok_emb.weight
         self.chunk, self.cap, self.ratio_weight, self.ce_chunk = chunk, cap, ratio_weight, ce_chunk
+        self.plan_weight, self.plan_window = plan_weight, plan_window
+        self.window = window  # > 0: encoder and decoder blocks attend to the last `window` tokens only; main sees all
         self.last, self.stats = {}, {}
 
     @staticmethod
@@ -89,11 +96,15 @@ class HierarchicalNCM(nn.Module):
         return h, v1
 
     def _trunk(self, x: torch.Tensor, boundary: torch.Tensor | None = None):
-        """x [B, T] -> (normed decoder output [B, T, d], p [B, T] fp32, boundaries [B, T] bool, after the cap).
+        """x [B, T] -> (normed decoder output [B, T, d], p [B, T] fp32, boundaries [B, T] bool, after the cap,
+        main's output [B, K, d] (unit RMS), each chunk's start position [B, K] (-1: no chunk in that slot)).
         boundary: forced chunk starts (tests); position 0 always starts one."""
         B, T = x.shape
         pos = torch.arange(T, device=x.device)
-        xh, v1 = self._run(self.layers["enc"], self.tok_emb(x), is_causal=True, position_ids=pos)
+        tok = {"is_causal": True, "position_ids": pos}
+        if self.window:
+            tok["attn_mask"] = (pos[:, None] >= pos) & (pos[:, None] - pos < self.window)
+        xh, v1 = self._run(self.layers["enc"], self.tok_emb(x), **tok)
         d = xh.shape[-1]
         xn = F.rms_norm(xh, (d,), eps=1e-6)  # unit RMS, in xh's dtype
         cos = (xn[:, 1:] * xn[:, :-1]).sum(-1, dtype=torch.float32) / d
@@ -105,13 +116,25 @@ class HierarchicalNCM(nn.Module):
         b, cid = b & (cid < K), cid.clamp_max(K - 1)  # each position's chunk; boundaries past the K-th dropped
         put = torch.where(b, cid + torch.arange(B, device=x.device)[:, None] * K, B * K).flatten()  # B * K: a spare
         z = xh.new_zeros(B * K + 1, d).index_copy(0, put, xh.flatten(0, 1))[:-1].view(B, K, d)
+        starts = torch.full((B * K + 1,), -1, device=x.device).index_copy(0, put, pos.repeat(B))[:-1].view(B, K)
         z = self._run(self.layers["main"], z, is_causal=True, position_ids=torch.arange(K, device=x.device))[0]
-        z = F.rms_norm(z, (d,), eps=1e-6) * self.z_scale.to(z.dtype)
+        zn = F.rms_norm(z, (d,), eps=1e-6)
+        z = zn * self.z_scale.to(z.dtype)
         up = z.gather(1, cid[..., None].expand(-1, -1, d))
         c = torch.where(b, p, 1 - p)
         h = up * (c + (1 - c).detach())[..., None].to(up.dtype) + xh  # straight-through: x 1, grad into p
-        h = self._run(self.layers["dec"], h, v1, is_causal=True, position_ids=pos)[0]
-        return self.norm(h), p, b
+        h = self._run(self.layers["dec"], h, v1, **tok)[0]
+        return self.norm(h), p, b, zn, starts
+
+    @staticmethod
+    def plan_targets(emb: nn.Embedding, ids: torch.Tensor, starts: torch.Tensor, W: int) -> torch.Tensor:
+        """ids [B, T + 1], starts [B, K] -> [B, K, d]: the mean embedding of ids[s + 1 .. s + W] (those that exist)
+        for each chunk start s; 0 for an empty slot (s = -1)."""
+        T = ids.shape[1] - 1
+        idx = starts[..., None] + 1 + torch.arange(W, device=ids.device)  # [B, K, W]
+        ok = (starts[..., None] >= 0) & (idx <= T)
+        e = emb(ids.gather(1, idx.clamp(0, T).flatten(1)).view(idx.shape)) * ok[..., None]
+        return e.sum(2) / ok.sum(2, keepdim=True).clamp_min(1)
 
     def hidden(self, x: torch.Tensor, boundary: torch.Tensor | None = None) -> torch.Tensor:
         return self._trunk(x, boundary)[0]
@@ -120,12 +143,23 @@ class HierarchicalNCM(nn.Module):
         """ids [B, T + 1] -> (CE + ratio_weight * ratio loss in training, the CE alone in eval; accuracy).
         As MTPLM: self.last = {"main": (CE, accuracy)} (the trainer's evaluate); self.stats = {"tokens_per_chunk"}."""
         target = ids[:, 1:].flatten()
-        h, p, b = self._trunk(ids[:, :-1], boundary)
+        h, p, b, zn, starts = self._trunk(ids[:, :-1], boundary)
         loss, hits = _part_loss(h.flatten(0, 1), self.lm_head.weight, target, self.ce_chunk)
         ce, ratio = loss / len(target), ratio_loss(b.float().mean(), p.mean(), self.chunk)
         acc = hits.float().mean()
         self.last, self.stats = {"main": (ce.detach(), acc.detach())}, {"tokens_per_chunk": b.numel() / b.sum()}
-        return (ce + self.ratio_weight * ratio if self.training else ce), acc
+        if not self.training:
+            return ce, acc
+        loss = ce + self.ratio_weight * ratio
+        if self.plan is not None:  # InfoNCE: log N - nce is a lower bound on I(chunk state; its next tokens)
+            ok = starts >= 0
+            tgt = self.plan_targets(self.tok_emb, ids, starts, self.plan_window).detach()
+            q = F.normalize(self.plan["q"](zn[ok]).float(), dim=-1)
+            k = F.normalize(self.plan["t"](tgt[ok].to(zn.dtype)).float(), dim=-1)
+            nce = F.cross_entropy(q @ k.T / 0.1, torch.arange(len(q), device=q.device))
+            self.stats.update(plan_nce=nce.detach(), plan_mi=math.log(len(q)) - nce.detach())
+            loss = loss + self.plan_weight * nce
+        return loss, acc
 
 
 def _step(blocks, x: torch.Tensor, start: int, cache: KVCache, v1: torch.Tensor | None = None):
@@ -147,6 +181,7 @@ def ncm_greedy(model: HierarchicalNCM, prompt: torch.Tensor, max_new: int) -> tu
     """prompt [1, P] -> ([1, max_new] greedy tokens, stats). Per new token: the encoder and decoder blocks on it,
     the main blocks only when it starts a chunk. The outputs equal model.hidden's argmax over the final sequence
     (prompt + output[:-1], its K from that length)."""
+    assert not model.window, "ncm_greedy: no window support (its caches keep every token)"
     P = prompt.shape[1]
     L = P + max_new - 1
     K = min(L, math.ceil(L * model.cap / model.chunk / 8) * 8)

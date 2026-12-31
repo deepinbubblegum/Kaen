@@ -110,6 +110,9 @@ def main():
     ap.add_argument("--main", type=int, default=8, help="NCM: main blocks (over chunks)")
     ap.add_argument("--dec", type=int, default=2, help="NCM: decoder blocks (over tokens)")
     ap.add_argument("--chunk", type=float, default=4.0, help="NCM: target tokens per chunk (ratio loss)")
+    ap.add_argument("--ncm-vr", action="store_true", help="NCM: value residual (as the AR shape has)")
+    ap.add_argument("--plan-weight", type=float, default=0.0, help="NCM: InfoNCE of chunk states on their next tokens")
+    ap.add_argument("--window", type=int, default=0, help="NCM: token blocks attend to the last N tokens only")
     ap.add_argument("--chunk-k", type=int, default=4, help="CLM: tokens per step (one joint chunk)")
     ap.add_argument("--dz", type=int, default=64, help="CLM: latent size per chunk")
     ap.add_argument("--no-latent", action="store_true", help="CLM: independent marginals (no z)")
@@ -137,7 +140,8 @@ def main():
         model = ChunkLatentLM(args.chunk_k, args.dz, not args.no_latent, args.dec_layers, kl_warm=args.kl_warm,
                               prior_mix=args.prior_mix, **shape)
     elif args.objective == "ncm":
-        model = HierarchicalNCM(32768, 384, 6, 2, args.enc, args.main, args.dec, args.chunk, max_seq_len=1024)
+        model = HierarchicalNCM(32768, 384, 6, 2, args.enc, args.main, args.dec, args.chunk, max_seq_len=1024,
+                                value_residual=args.ncm_vr, plan_weight=args.plan_weight, window=args.window)
     else:
         cuts = [int(c) for c in args.adaptive_cutoffs.split(",")] if args.adaptive_cutoffs else None
         assert not cuts or args.objective == "ar", "--adaptive-cutoffs: AR only"
@@ -173,6 +177,7 @@ def main():
         for o in opts:
             o.zero_grad(set_to_none=True)
         run, n_run = run + loss.item(), n_run + 1
+        mi = model.stats.get("plan_mi") if args.objective == "ncm" else None  # the last training step's bound
         if step % args.eval_every == 0 or step == args.steps:
             v = val_per_token(model, args.objective, val, args.batch, args.k)
             rec = {"step": step, "epoch": step * args.batch / args.rows, "val": v, "train": run / n_run,
@@ -182,6 +187,7 @@ def main():
             print(f"step {step:5d} | epoch {rec['epoch']:6.1f} | train {rec['train']:.4f} | val {v:.4f} "
                   f"({math.exp(v):,.0f} ppl) | {rec['time']:.0f}s"
                   + (f" | val tokens per chunk {model.stats['tokens_per_chunk']:.2f}" if args.objective == "ncm" else "")
+                  + (f" | plan MI >= {mi:.2f} nats" if mi is not None else "")
                   + ("".join(f" | {k} {v:.4f}" for k, v in model.stats.items()) if args.objective == "clm" else ""),
                   flush=True)
     if args.adaptive_cutoffs:

@@ -142,3 +142,50 @@ def test_trainer_and_eval_full_val(tmp_path, monkeypatch):
     eval_full_val.main()
     got = json.load(open(tmp_path / "e.json"))[path]["val"]
     assert abs(got["val/loss"] - final["val/loss"]) < 1e-5, (got, final)
+
+
+def test_plan_targets_are_the_mean_embedding_of_the_tokens_after_each_chunk_start():
+    emb = torch.nn.Embedding(T + 1, 1)
+    emb.weight.data = torch.arange(T + 1.0)[:, None]  # token i embeds as i
+    ids = torch.arange(T + 1)[None]
+    starts = torch.tensor([[0, 4, 12, 14, -1]])  # -1: a padded chunk slot
+    got = HierarchicalNCM.plan_targets(emb, ids, starts, 4)[0, :, 0]
+    torch.testing.assert_close(got, torch.tensor([2.5, 6.5, 14.5, 15.5, 0.0]))  # 14: only 15 and 16 exist
+
+
+def test_plan_loss_adds_infonce_over_the_batch_chunks_and_leaves_eval_alone():
+    torch.manual_seed(0)
+    model = HierarchicalNCM(V, 32, 4, 2, enc_layers=1, main_layers=1, dec_layers=1, max_seq_len=64, plan_weight=0.5)
+    ids = torch.randint(0, V, (4, T + 1), generator=torch.Generator().manual_seed(2))
+    b = torch.zeros(4, T, dtype=torch.bool)
+    b[:, ::4] = True  # 4 chunks a row: 16 candidates
+    loss, _ = model(ids, boundary=b)
+    nce, mi = model.stats["plan_nce"], model.stats["plan_mi"]
+    loss.backward()
+    assert model.plan["q"].weight.grad.abs().sum() > 0 and model.plan["t"].weight.grad.abs().sum() > 0
+    model.plan_weight = 0.0
+    base, _ = model(ids, boundary=b)
+    torch.testing.assert_close(loss - base, 0.5 * nce)
+    assert 0 < nce and torch.isclose(mi, torch.log(torch.tensor(16.0)) - nce)
+    model.eval()
+    ce, _ = model(ids, boundary=b)
+    assert torch.isclose(ce, model.last["main"][0]) and "plan_nce" not in model.stats
+
+
+def test_window_limits_the_token_blocks_to_recent_tokens():
+    torch.manual_seed(0)
+    m = HierarchicalNCM(V, 32, 4, 2, enc_layers=1, main_layers=1, dec_layers=1, max_seq_len=64, window=3).eval()
+    m.z_scale.data.zero_()  # main's path off: only the windowed token blocks remain
+    x = torch.randint(0, V, (2, T), generator=torch.Generator().manual_seed(1))
+    y = x.clone()
+    y[:, :8] = (y[:, :8] + 1) % V
+    h, g = m.hidden(x), m.hidden(y)
+    torch.testing.assert_close(g[:, 12:], h[:, 12:])  # 2 blocks of window 3 reach 4 tokens back: 8 + 4 = 12
+    assert not torch.allclose(g[:, 11], h[:, 11])  # 11 still sees token 7
+    with pytest.raises(AssertionError, match="window"):
+        ncm_greedy(m, x[:1, :4], 2)
+    m.z_scale.data.fill_(0.1)  # main back on: still causal
+    h = m.hidden(x)
+    y = x.clone()
+    y[:, 9:] = (y[:, 9:] + 1) % V
+    torch.testing.assert_close(m.hidden(y)[:, :9], h[:, :9])
