@@ -76,9 +76,22 @@ DEV_GPU0_ARGS = MAIN1B; DEV_GPU1_ARGS = []; DEV_NCM_DECODE = (); DEV_DATA, DEV_C
 Per session, read: s/step, `peak` (allocated / reserved, GiB), fp16 steps skipped, and the val loss where it stopped.
 Compare with the 500M at equal steps (round 31: 3.0811 at step 10,300).
 
+## Local smoke test (RTX 3060, 1 rank, bf16, 5d73876)
+
+6 steps of `configs/kaen_moe1b_t4x2.yaml` on kaen-data-v1, grad_accum 2, no checkpoint:
+
+| rows per forward | peak allocated / reserved (GiB) | s/step |
+|---|---|---|
+| 2 | 10.49 / 10.72 | 1.30 |
+| 4 | 10.75 / 10.86 | 1.33 |
+
+The loss falls from 10.5 to 8.4-8.8 in 6 steps, and the MoE bias moves on every block. ~0.13 GiB per row, so 8 rows
+come to ~11.3 GiB (the estimate above) and 16 rows to ~12.3 GiB, of the T4's 14.56. The CUDA-only tests of
+test_moe.py and test_muon.py pass on the 3060 too (32 passed).
+
 ## Not checked
 
-- Nothing of this ran on a GPU here (the local 3060 was in use). The memory column "1B now" is computed from the
-  tensor sizes plus round 31's measured activations, not measured.
+- The T4 itself: fp16 autocast and the two-rank all-reduce ran only on CPU ranks (gloo) in the tests. Session 1's
+  `peak` line is the real number.
 - Whether 34 experts beat 16 at equal tokens on this data: that is what the 1B vs 500M comparison answers.
 - Decoding: StaticDecoder refuses MoE.
