@@ -37,12 +37,15 @@ def build_model(mc: dict) -> nn.Module:
     blocks and ncm_dec decoder blocks over tokens, n_layers main blocks over chunks of ~ncm_chunk tokens)."""
     if not mc.get("ncm_chunk"):
         return MTPLM(**mc)
-    off = [k for k in ("mtp_depth", "moe_experts", "adaptive_cutoffs", "scaled_residual_init") if mc.get(k)]
+    off = [k for k in ("mtp_depth", "moe_hidden", "moe_dense_first", "adaptive_cutoffs", "scaled_residual_init")
+           if mc.get(k)]
     assert not off, f"model.ncm_chunk: set {off} to 0 / null / false (not in HierarchicalNCM)"
+    # moe_experts: the decoder blocks' MLPs (encoder and main stay dense)
     return HierarchicalNCM(mc["vocab_size"], mc["d_model"], mc["n_heads"], mc["n_kv_heads"], mc["ncm_enc"],
                            mc["n_layers"], mc["ncm_dec"], mc["ncm_chunk"], max_seq_len=mc["max_seq_len"],
                            qk_norm=mc.get("qk_norm", False), ce_chunk=mc.get("ce_chunk", 2048),
-                           value_residual=bool(mc.get("value_residual")))
+                           value_residual=bool(mc.get("value_residual")), moe_experts=mc.get("moe_experts", 0),
+                           moe_top_k=mc.get("moe_top_k", 2))
 
 
 def load_config(path: str, overrides: list[str]) -> dict:
@@ -515,7 +518,8 @@ def main():
         print("[value residual] v_lambda (own v / v1) per block: " + " | ".join(f"{l} {a:.3f}/{b:.3f}" for l, (a, b) in lam))
     if moes:  # how hard load balancing had to push: a wide spread = a router that favours some experts
         print("[moe] routing bias max - min per block: " + " | ".join(
-            f"{l} {(b.mlp.bias.max() - b.mlp.bias.min()).item():.3f}" for l, b in enumerate(model.layers)))
+            f"{l} {(b.mlp.bias.max() - b.mlp.bias.min()).item():.3f}" for l, b in enumerate(stack)
+            if isinstance(b.mlp, MoE)))  # NCM: enc, main, dec; dense blocks (moe_dense_first, NCM's enc) have none
     if scaler.is_enabled():
         print(f"[amp] fp16 GradScaler: {skipped} of {N - step0} steps skipped (inf/NaN gradients), "
               f"final scale {scaler.get_scale():.0f}")

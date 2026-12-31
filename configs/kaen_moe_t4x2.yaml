@@ -41,6 +41,7 @@ model:
   moe_experts: 8                # this recipe (v1: 0); 16 (160.5M): equal loss per token so far, 13% slower
   moe_top_k: 2                  # experts per token
   moe_hidden: 0                 # expert hidden size; 0 = dense hidden // moe_top_k (the dense FLOPs per token)
+  moe_dense_first: 0            # the first N blocks keep a dense MLP (an NCM's encoder: dense)
   adaptive_cutoffs: null        # e.g. [4096, 12288]: AdaptiveVocab (frequency clusters, tied) for tok_emb / lm_head
   adaptive_div: 2               # tail cluster i has dim d_model // adaptive_div ** i
   scaled_residual_init: false

@@ -225,7 +225,7 @@ class MTPLM(nn.Module):
                  ce_backend: str = "auto", mtp_ce_frac: float = 1.0, scaled_residual_init: bool = False,
                  mtp_vocab: int = 0, value_residual: bool = False, moe_experts: int = 0, moe_top_k: int = 2,
                  moe_hidden: int = 0, adaptive_cutoffs: list[int] | None = None, adaptive_div: int = 2,
-                 ncm_chunk: int = 0, ncm_enc: int = 2, ncm_dec: int = 2):
+                 ncm_chunk: int = 0, ncm_enc: int = 2, ncm_dec: int = 2, moe_dense_first: int = 0):
         super().__init__()
         # ncm_*: the trainer's switch to kaen/models/ncm.py, in every config's model section (MTPLM(**config) works)
         assert not ncm_chunk, "model.ncm_chunk > 0 is a HierarchicalNCM: build it with train_ar_baseline.build_model"
@@ -236,10 +236,11 @@ class MTPLM(nn.Module):
         self.tok_emb = None if adaptive_cutoffs else nn.Embedding(vocab_size, d_model)
         # value_residual: trunk blocks 1.. mix block 0's values in (learned v_lambda per block); MTP modules don't.
         # moe_experts > 0: trunk blocks use blocks.MoE (moe_top_k experts per token, hidden moe_hidden; 0 = the dense
-        # hidden // moe_top_k, the dense FLOPs per token); MTP modules stay dense
+        # hidden // moe_top_k, the dense FLOPs per token); MTP modules stay dense; the first moe_dense_first blocks too
         moe = (moe_experts, moe_top_k, moe_hidden) if moe_experts else None
         self.layers = nn.ModuleList(TransformerBlock(d_model, n_heads, 0.0, max_seq_len, n_kv_heads, qk_norm,
-                                                     value_residual and l > 0, moe) for l in range(n_layers))
+                                                     value_residual and l > 0, moe if l >= moe_dense_first else None)
+                                    for l in range(n_layers))
         self.norm = RMSNorm(d_model)
         self.lm_head = None if adaptive_cutoffs else nn.Linear(d_model, vocab_size, bias=False)
         _init_weights(self)

@@ -168,6 +168,25 @@ def test_moe500m_config_is_497m_at_100m_per_token():
     assert tc["amp_dtype"] == "auto"
 
 
+def test_round32_lanes_share_their_token_blocks():
+    """Round 32's two lanes on the 500M config: AR with 11 blocks, block 0 dense (moe_dense_first 1), vs NCM with a
+    dense encoder block, 2 dense main blocks over chunks and 10 MoE decoder blocks. Same token blocks; NCM adds the
+    concept path only."""
+    from train_ar_baseline import build_model, load_config
+    path = os.path.join(sb.ROOT, "configs", "kaen_moe500m_t4x2.yaml")
+    ar = load_config(path, ["model.n_layers=11", "model.moe_dense_first=1"])["model"]
+    ncm = load_config(path, ["model.ncm_chunk=4", "model.ncm_enc=1", "model.n_layers=2", "model.ncm_dec=10"])["model"]
+    with torch.device("meta"):
+        a, n = build_model(ar), build_model(ncm)
+    kinds = lambda blocks: ["moe" if isinstance(b.mlp, MoE) else "dense" for b in blocks]  # noqa: E731
+    assert kinds(a.layers) == ["dense"] + ["moe"] * 10
+    assert kinds(n.layers["enc"]) + kinds(n.layers["dec"]) == kinds(a.layers)
+    assert kinds(n.layers["main"]) == ["dense"] * 2
+    assert {b.mlp.n_experts for b in n.layers["dec"]} == {16} and n.layers["dec"][0].mlp.top_k == 2
+    with pytest.raises(AssertionError, match="moe_dense_first"):
+        build_model({**ncm, "moe_dense_first": 1})
+
+
 def test_static_decoder_refuses_moe():
     with pytest.raises(AssertionError, match="MoE"):
         StaticDecoder(tiny(0, moe_experts=4).eval(), 8, cuda_graph=False)
