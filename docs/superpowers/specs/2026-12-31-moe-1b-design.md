@@ -57,9 +57,10 @@ peak is at most ~11.3 GiB, 16 rows (grad_accum 8) should fit at ~12.7 and cut th
   sessions of DEV_STOP_H 10.
 - Rolling ckpt.pt with optimizer state: ~6.3 GB (+ its .tmp while saving) of /kaggle/working's 20 GB.
 
-## Round 33: the 1B main run (prepared, not run)
+## Round 33: the 1B main run (notebooks/kaen_moe1b_kaggle.ipynb, not run yet)
 
-Run it after round 31's last session, in a fresh notebook version. Session 1 inputs: kaen-data-v2 only. Each later
+Import `notebooks/kaen_moe1b_kaggle.ipynb` (round 31's notebook with these Settings) as its own Kaggle notebook, so
+round 31's stays as it is. It shares round 31's weekly GPU quota. Session 1 inputs: kaen-data-v2 only. Each later
 session: New Dataset from the previous session's output, Add Input it (remove the one before), Save & Run All as it
 is. Settings:
 

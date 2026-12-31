@@ -1219,11 +1219,16 @@ print(buf.getvalue())
 c, txt, ck31 = dict(CMDS), buf.getvalue(), f"{OUT}/checkpoints/DEV/ddp/ckpt.pt"
 assert list(c) == ["ddp"] and LANES[-1] == {"0,1": ["ddp"]} and all(d31["status"].values()), (sorted(c), LANES[-1:])
 cmd = c["ddp"]
-assert "torch.distributed.run" in cmd and cmd[cmd.index("--config") + 1] == "configs/kaen_moe500m_t4x2.yaml", cmd
-for item in ("train.max_steps=37300", "train.batch_size=16", "train.save_every=500", "train.eval_every=2500",
-             "train.warmup_steps=500", "train.decay_frac=0.4", "train.seed=1338", "model.mtp_depth=0"):
+S: dict = {}
+exec(settings, S)  # this notebook's Settings: round 31's (kaen_mtp_kaggle.ipynb) or round 33's (kaen_moe1b_kaggle.ipynb)
+assert "torch.distributed.run" in cmd and cmd[cmd.index("--config") + 1] == S["DEV_CFG"], cmd
+rows = {"configs/kaen_moe500m_t4x2.yaml": ("16", None), "configs/kaen_moe1b_t4x2.yaml": ("8", "16")}[S["DEV_CFG"]]
+for item in ("train.max_steps=37300", f"train.batch_size={rows[0]}", "train.save_every=500", "train.eval_every=2500",
+             "train.warmup_steps=500", "train.decay_frac=0.4", "train.seed=1338", "model.mtp_depth=0",
+             *([f"train.grad_accum={rows[1]}"] if rows[1] else [])):
     assert last(cmd, item.split("=")[0]) == item, (item, cmd)  # MAIN's items win over DEVSET's
-assert not any(x.startswith(("train.lr=", "train.grad_accum=")) for x in cmd), cmd  # the config's lr 4e-3, accum 8
+assert not any(x.startswith("train.lr=") for x in cmd), cmd  # the config's lr 4e-3
+assert rows[1] or not any(x.startswith("train.grad_accum=") for x in cmd), cmd  # 500M: the config's accum 8
 stop = float(cmd[cmd.index("--stop-at") + 1])
 assert abs(stop - (t0 + 10 * 3600)) < 60 and abs(TIMEOUTS["ddp"] - (10 * 3600 + 1800)) < 60, (stop, TIMEOUTS["ddp"])
 assert "ddp stopped at step 9320 of 37300 (--stop-at)" in txt and re.search(r"\nddp   \|   \d\.\d{4} \| -       \|  9320 \|", txt), txt

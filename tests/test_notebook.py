@@ -14,8 +14,9 @@ IMPORTS = ("import glob, hashlib, importlib.util, json, math, os, re, shutil, si
 
 
 @pytest.mark.slow  # ~80 s, mostly the notebook's lane polling
-def test_notebook_dry_run_of_every_phase():
-    r = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "nb_dryrun.py"), NB], capture_output=True,
+@pytest.mark.parametrize("nb", [NB, os.path.join(ROOT, "notebooks", "kaen_moe1b_kaggle.ipynb")])  # round 33's copy
+def test_notebook_dry_run_of_every_phase(nb):
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "nb_dryrun.py"), nb], capture_output=True,
                        text=True, encoding="utf-8", timeout=900, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     assert r.returncode == 0 and "DRY RUN OK" in r.stdout, r.stdout[-3000:] + r.stderr[-3000:]
 
