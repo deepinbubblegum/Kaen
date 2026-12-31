@@ -37,7 +37,8 @@ class NCMStaticDecoder(StaticDecoder):
 
     def __init__(self, model: HierarchicalNCM, max_new: int, *, dtype: torch.dtype | None = None,
                  cuda_graph: bool | None = None, max_len: int | None = None):
-        assert not model.window and not model.pool, "NCMStaticDecoder: no window / pool support"
+        assert not model.window and not model.pool and not model.concept_route, \
+            "NCMStaticDecoder: no window / pool / concept_route support"
         self.m, self.N, v = model, max_new, model.vocab
         emb_w = v.tables[0].weight if v is not None else model.tok_emb.weight
         dev = self.dev = emb_w.device

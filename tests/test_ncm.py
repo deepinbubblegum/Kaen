@@ -6,6 +6,7 @@ import sys
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 sys.path[:0] = [os.path.join(os.path.dirname(__file__), ".."), os.path.join(os.path.dirname(__file__), "..", "scripts"),
                 os.path.dirname(__file__)]
@@ -255,3 +256,38 @@ def test_static_decoder_two_level_head_equals_ncm_greedy(graph):
         reads += sum(st["tail_reads"])
         tails += int((m.vocab.rank[out] >= 8).sum())
     assert 0 < reads < 2 * 2 * 19 and tails > 0, (reads, tails)  # tails read on one run, not on the other
+
+
+def test_moe_route_picks_the_experts_from_the_route_not_the_input():
+    from kaen.models.blocks import MoE
+    torch.manual_seed(0)
+    m = MoE(16, 4, 2)
+    x, r = torch.randn(2, 5, 16), torch.randn(2, 5, 16)
+    y = m(x, route=r)
+    s = torch.sigmoid(m.router(r))
+    idx = s.topk(2, -1).indices
+    w = s.gather(-1, idx) / s.gather(-1, idx).sum(-1, keepdim=True)
+    ex = lambda e, v: F.linear(F.silu(F.linear(v, m.w_gate[e])) * F.linear(v, m.w_up[e]), m.w_down[e])  # noqa: E731
+    ref = torch.stack([sum(w[b, t, j] * ex(idx[b, t, j], x[b, t]) for j in range(2))
+                       for b in range(2) for t in range(5)]).view(2, 5, 16)
+    torch.testing.assert_close(y, ref)
+
+
+def test_concept_route_gives_a_chunk_one_routing_and_stays_causal():
+    torch.manual_seed(0)
+    m = HierarchicalNCM(V, 32, 4, 2, 1, 1, 2, max_seq_len=64, moe_experts=4, concept_route=True).eval()
+    x = torch.randint(0, V, (2, T), generator=torch.Generator().manual_seed(1))
+    b = torch.zeros(2, T, dtype=torch.bool)
+    b[:, ::4] = True
+    seen = []
+    hook = m.layers["dec"][1].mlp.router.register_forward_hook(lambda mod, i, o: seen.append(i[0]))
+    h = m.hidden(x, boundary=b)
+    hook.remove()
+    r = seen[0].view(2, T // 4, 4, -1)
+    torch.testing.assert_close(r, r[:, :, :1].expand_as(r))  # one router input per chunk
+    assert not torch.allclose(r[:, 0, 0], r[:, 1, 0])
+    y = x.clone()
+    y[:, 9:] = (y[:, 9:] + 1) % V
+    torch.testing.assert_close(m.hidden(y, boundary=b)[:, :9], h[:, :9])
+    with pytest.raises(AssertionError, match="concept_route"):
+        ncm_greedy(m, x[:1, :4], 2)

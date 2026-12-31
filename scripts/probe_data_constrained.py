@@ -45,6 +45,7 @@ from kaen.models.mdlm import MaskedDiffusionLM  # noqa: E402
 from kaen.models.mtp import MTPLM  # noqa: E402
 from kaen.models.ncm import HierarchicalNCM  # noqa: E402
 from kaen.utils.shortlist import token_counts  # noqa: E402
+from kaen.models.blocks import MoE, SwiGLU  # noqa: E402
 from train_ar_baseline import lr_lambda, make_optimizer, optimizer_step  # noqa: E402
 
 
@@ -125,6 +126,9 @@ def main():
     ap.add_argument("--adaptive-div", type=int, default=2, help="AR: tail cluster i has dim d_model // div**i")
     ap.add_argument("--seq-len", type=int, default=256)
     ap.add_argument("--n-layers", type=int, default=6, help="AR / MDLM / CLM: blocks")
+    ap.add_argument("--moe-experts", type=int, default=0, help="AR: every block's MLP; NCM: the decoder's (top 2)")
+    ap.add_argument("--concept-route", action="store_true", help="NCM: the decoder's routers read the chunk's concept")
+    ap.add_argument("--moe-dense-first", type=int, default=0, help="AR: the first N blocks keep a dense MLP")
     ap.add_argument("--lr", type=float, default=4e-3)
     ap.add_argument("--decay-frac", type=float, default=0.4)
     ap.add_argument("--seed", type=int, default=1338)
@@ -147,12 +151,15 @@ def main():
     elif args.objective == "ncm":
         model = HierarchicalNCM(32768, 384, 6, 2, args.enc, args.main, args.dec, args.chunk, max_seq_len=1024,
                                 value_residual=args.ncm_vr, plan_weight=args.plan_weight, window=args.window,
-                                pool=args.pool, adaptive_cutoffs=cuts, adaptive_div=args.adaptive_div)
+                                pool=args.pool, adaptive_cutoffs=cuts, adaptive_div=args.adaptive_div,
+                                moe_experts=args.moe_experts, concept_route=args.concept_route)
     else:
         assert not cuts or args.objective == "ar", "--adaptive-cutoffs: AR or NCM only"
         model = (MTPLM(**shape, ce_backend="custom_chunked", adaptive_cutoffs=cuts,
-                       adaptive_div=args.adaptive_div) if args.objective == "ar"
+                       adaptive_div=args.adaptive_div, moe_experts=args.moe_experts) if args.objective == "ar"
                  else MaskedDiffusionLM(**shape))
+    for blk in list(model.layers)[: args.moe_dense_first] if args.objective == "ar" else []:
+        blk.mlp = SwiGLU(shape["d_model"])  # as NCM's dense encoder block in front of its MoE decoder
     if cuts:
         model.vocab.set_rank(token_counts(args.train_bin, 32768))
     model = model.to(dev)
@@ -167,6 +174,7 @@ def main():
     print(f"[probe] {args.objective} | {args.rows} unique rows ({args.rows * row / 1e6:.2f}M tokens) | {args.steps} "
           f"steps x {args.batch} rows = {args.steps * args.batch / args.rows:.1f} epochs | val {len(val)} rows | "
           f"{sum(p.numel() for p in model.parameters()) / 1e6:.2f}M params", flush=True)
+    moes = [m for m in model.modules() if isinstance(m, MoE)]
     for step in range(1, args.steps + 1):
         idx = []
         while len(idx) < args.batch:  # epochs of shuffled rows, without replacement inside an epoch
@@ -179,6 +187,8 @@ def main():
             loss, _ = model(xb[:, 1:]) if args.objective == "mdlm" else model(xb)
         scaler.scale(loss).backward()
         optimizer_step(model, opts, scheds, scaler, 1.0)
+        for m in moes:  # load balancing, as train_ar_baseline.py
+            m.update_bias()
         for o in opts:
             o.zero_grad(set_to_none=True)
         run, n_run = run + loss.item(), n_run + 1

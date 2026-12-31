@@ -61,17 +61,19 @@ class HierarchicalNCM(nn.Module):
                  main_layers: int, dec_layers: int, chunk: float = 4.0, ratio_weight: float = 0.03,
                  max_seq_len: int = 1024, qk_norm: bool = True, ce_chunk: int = 2048, value_residual: bool = False,
                  cap: float = 1.25, plan_weight: float = 0.0, plan_window: int = 4, plan_dim: int = 128,
-                 window: int = 0, pool: bool = False, adaptive_cutoffs: list[int] | None = None, adaptive_div: int = 2):
+                 window: int = 0, pool: bool = False, adaptive_cutoffs: list[int] | None = None, adaptive_div: int = 2,
+                 moe_experts: int = 0, moe_top_k: int = 2, concept_route: bool = False):
         super().__init__()
         # value_residual (as MTPLM's): the encoder's blocks 1.. and every decoder block mix in encoder block 0's
         # values of the same tokens; main blocks 1.. mix in main block 0's values of the same chunks
-        blocks = lambda n, first: nn.ModuleList(TransformerBlock(  # noqa: E731
-            d_model, n_heads, 0.0, max_seq_len, n_kv_heads, qk_norm, value_residual and (l > 0 or not first))
+        blocks = lambda n, first, moe=None: nn.ModuleList(TransformerBlock(  # noqa: E731
+            d_model, n_heads, 0.0, max_seq_len, n_kv_heads, qk_norm, value_residual and (l > 0 or not first), moe)
             for l in range(n))
         self.tok_emb = None if adaptive_cutoffs else nn.Embedding(vocab_size, d_model)
         # under "layers.": make_optimizer puts their matrices on Muon, as MTPLM's blocks
         self.layers = nn.ModuleDict({"enc": blocks(enc_layers, True), "main": blocks(main_layers, True),
-                                     "dec": blocks(dec_layers, enc_layers == 0)})
+                                     "dec": blocks(dec_layers, enc_layers == 0,
+                                                   (moe_experts, moe_top_k, 0) if moe_experts else None)})
         self.norm = RMSNorm(d_model)
         self.z_scale = nn.Parameter(torch.full((d_model,), 0.1))
         self.lm_head = None if adaptive_cutoffs else nn.Linear(d_model, vocab_size, bias=False)
@@ -90,6 +92,9 @@ class HierarchicalNCM(nn.Module):
         self.plan_weight, self.plan_window = plan_weight, plan_window
         self.window = window  # > 0: encoder and decoder blocks attend to the last `window` tokens only; main sees all
         self.pool = pool  # main's input for chunk k also gets the mean encoder output over chunk k - 1 (causal)
+        # concept_route (decoder MoE): the routers read the token's chunk's main output (unit RMS), not the token
+        assert not concept_route or moe_experts, "concept_route needs moe_experts"
+        self.concept_route = concept_route
         self.last, self.stats = {}, {}
 
     @staticmethod
@@ -134,6 +139,8 @@ class HierarchicalNCM(nn.Module):
         up = z.gather(1, cid[..., None].expand(-1, -1, d))
         c = torch.where(b, p, 1 - p)
         h = up * (c + (1 - c).detach())[..., None].to(up.dtype) + xh  # straight-through: x 1, grad into p
+        if self.concept_route:
+            tok["route"] = zn.gather(1, cid[..., None].expand(-1, -1, d))
         h = self._run(self.layers["dec"], h, v1, **tok)[0]
         return self.norm(h), p, b, zn, starts
 
@@ -203,7 +210,7 @@ def ncm_greedy(model: HierarchicalNCM, prompt: torch.Tensor, max_new: int) -> tu
     """prompt [1, P] -> ([1, max_new] greedy tokens, stats). Per new token: the encoder and decoder blocks on it,
     the main blocks only when it starts a chunk. The outputs equal model.hidden's argmax over the final sequence
     (prompt + output[:-1], its K from that length)."""
-    assert not model.window and not model.pool, "ncm_greedy: no window / pool support"
+    assert not model.window and not model.pool and not model.concept_route, "ncm_greedy: no window / pool / concept_route"
     P = prompt.shape[1]
     L = P + max_new - 1
     K = min(L, math.ceil(L * model.cap / model.chunk / 8) * 8)

@@ -11,8 +11,9 @@ Outcome in brief:
   - It is exact.
   - At 22M it beats AR at equal training time on two seeds.
   - At decode it reads 2.1x (exact greedy) to 4.7x (sampling) fewer head rows.
-- NCM itself (fixes 1-5 below): no formula made its concepts carry usable information. NCM v2 is a 5-block AR in loss,
-  and slower than one to train and to decode.
+- NCM itself (fixes 1-6 below): no formula made its concepts useful, as information or as a choice of experts.
+  NCM v2 is a 5-block AR in loss, and slower than one to train and to decode. With MoE decoders it ties an AR of the
+  same layout.
 
 ## What the measured limits say about the mathematics
 
@@ -316,6 +317,39 @@ Setup: 22M probe checkpoints at 1500 steps, 100,000 rows, seed 1338. Batch-1 gre
 - A plain 5-block AR matches NCM v2's loss (+0.005), trains 7% faster and decodes 9% faster.
 - So NCM v2 is not below the AR frontier at this size. It is a point on it, the 5-block one, paid for with a router,
   a main stack and a host sync per token.
+
+**6. Concepts that pick parameters, not information.** The decoder's MLPs become MoE: 8 experts, top 2, half-width,
+so a token costs the dense FLOPs.
+
+- concept_route: the routers read the token's chunk's main output (unit RMS) instead of the token, so a chunk has
+  one routing.
+- The baselines route per token.
+
+1500 steps, seed 1338:
+
+| model | val | time |
+|---|---|---|
+| AR 6, MoE in every block | 4.1564 | 228 s |
+| AR 5, block 0 dense, 4 MoE (moe_dense_first 1) | 4.1787 | 191 s |
+| NCM v2, MoE decoder, token-routed | 4.1555 | 201 s |
+| NCM v2, MoE decoder, concept-routed | 4.5113 | 198 s |
+| NCM v2 without main, MoE decoder | 4.1742 | 195 s |
+
+Equal time, ~228 s:
+
+| model | seed 1338 | seed 1339 |
+|---|---|---|
+| AR 6, MoE in every block (1500 steps) | 4.1564 | 4.1458 |
+| AR 5, block 0 dense + 4 MoE (1790) | 4.1056 | 4.1026 |
+| NCM v2, MoE decoder (1700) | 4.1060 | 4.1169 |
+| NCM v2 without main, MoE decoder (1750) | 4.1063 | 4.1183 |
+
+- Routing by concept fails, by +0.36.
+- At equal steps main looks worth 0.019 with an MoE decoder. At equal time that is gone (0.000 / 0.001).
+- NCM's MoE layout beats AR 6 with MoE everywhere by 0.03-0.05. A plain AR with the same layout does as well or
+  better (-0.000 / -0.014). The gain is the layout, not the concepts.
+- The layout gain is fewer MoE layers, each with its host sync, and a dense block 0. That is an AR finding at 22M on
+  a 3060, unchecked at 500M on T4.
 
 Conclusion for NCM over BPE tokens at 22M:
 

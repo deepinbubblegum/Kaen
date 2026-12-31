@@ -90,10 +90,11 @@ class MoE(nn.Module):
         self.register_buffer("bias", torch.zeros(n_experts))  # in checkpoints: the routing depends on it
         self.register_buffer("load", torch.zeros(n_experts), persistent=False)  # tokens per expert since update_bias
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, route: torch.Tensor | None = None) -> torch.Tensor:
+        """route: what the router reads in x's place (same shape), e.g. a chunk's concept for all its tokens."""
         flat = x.reshape(-1, x.shape[-1])
         E, k = self.n_experts, self.top_k
-        s = torch.sigmoid(self.router(flat).float())  # [N, E]
+        s = torch.sigmoid(self.router(flat if route is None else route.reshape(flat.shape)).float())  # [N, E]
         idx = (s + self.bias).topk(k, dim=-1).indices  # [N, k]
         w = s.gather(1, idx)
         w = (w / w.sum(-1, keepdim=True)).flatten()
@@ -209,8 +210,8 @@ class TransformerBlock(nn.Module):
 
     def forward(self, x: torch.Tensor, attn_mask: torch.Tensor | None = None, is_causal: bool = False,
                 position_ids: torch.Tensor | None = None, past_kv: KV | None = None, return_kv: bool = False,
-                v1: torch.Tensor | None = None):
+                v1: torch.Tensor | None = None, route: torch.Tensor | None = None):
         h, new_kv = self.attn(self.norm1(x), attn_mask, is_causal, position_ids, past_kv, v1)
         x = x + self.drop(h)
-        x = x + self.drop(self.mlp(self.norm2(x)))
+        x = x + self.drop(self.mlp(self.norm2(x)) if route is None else self.mlp(self.norm2(x), route))
         return (x, new_kv) if return_kv else x
